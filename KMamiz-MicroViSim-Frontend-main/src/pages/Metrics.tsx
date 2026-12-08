@@ -21,7 +21,10 @@ import {
 import GraphService from "../services/GraphService";
 import { TServiceStatistics } from "../entities/TStatistics";
 import ServiceStatisticsTable from '../components/ServiceStatisticsTable';
-import PredictionComparison from "../components/PredictionComparison";
+import PredictionComparison, {
+  PREDICTION_EXPORT_CLASS,
+  PREDICTION_VISIBLE_CLASS,
+} from "../components/PredictionComparison";
 import SimulationService from "../services/SimulationService";
 import { TPredictionComparison } from "../entities/TPredictionComparison";
 
@@ -56,6 +59,7 @@ export default function Metrics() {
   const [statistics, setStatistics] = useState<TServiceStatistics[]>([]);
   const [downloading, setDownloading] = useState(false);
   const [predictionComparison, setPredictionComparison] = useState<TPredictionComparison>();
+  const [exportingPredictions, setExportingPredictions] = useState(false);
 
   useEffect(() => {
     const unsubscribe = [
@@ -115,10 +119,28 @@ export default function Metrics() {
     return new Promise((resolve) => setTimeout(resolve, ms));
   }
 
+  // Resolves once ready() holds, or after timeoutMs regardless.
+  async function waitUntil(ready: () => boolean, timeoutMs: number) {
+    const deadline = Date.now() + timeoutMs;
+    while (!ready() && Date.now() < deadline) await delay(100);
+  }
+
   async function downloadAll() {
     setDownloading(true);
     try {
-      const toolbars = document.querySelectorAll(".apexcharts-toolbar");
+      // The page shows one service's predictions at a time; draw them all to export them.
+      const predictedServices = predictionComparison?.services.length ?? 0;
+      if (predictedServices > 0) {
+        setExportingPredictions(true);
+        await waitUntil(
+          () => document.querySelectorAll(`.${PREDICTION_EXPORT_CLASS} .apexcharts-toolbar`).length >= predictedServices,
+          10000
+        );
+      }
+      // The chart on screen is also among those drawn for export, unless they failed to draw.
+      const drawnForExport = document.querySelectorAll(`.${PREDICTION_EXPORT_CLASS} .apexcharts-toolbar`).length > 0;
+      const toolbars = Array.from(document.querySelectorAll(".apexcharts-toolbar"))
+        .filter(toolbar => !drawnForExport || !toolbar.closest(`.${PREDICTION_VISIBLE_CLASS}`));
 
       // PNG
       for (const toolbar of Array.from(toolbars)) {
@@ -142,6 +164,7 @@ export default function Metrics() {
         await delay(300);
       }
     } finally {
+      setExportingPredictions(false);
       setDownloading(false);
     }
   }
@@ -193,7 +216,7 @@ export default function Metrics() {
           : null}
         {predictionComparison && predictionComparison.services.length > 0 && (
           <Grid item xs={12} padding={1}>
-            <PredictionComparison comparison={predictionComparison} />
+            <PredictionComparison comparison={predictionComparison} exportingAll={exportingPredictions} />
           </Grid>
         )}
         <Grid item xs={12} padding={1}>
