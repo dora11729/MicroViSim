@@ -118,6 +118,9 @@ export interface DerivationDiagnostics {
      */
     rawDriftSlopeMsPerHour: number;
 
+    /** t of p50 against time over observed slots; drift needs ≥ 2 on top of the threshold. */
+    driftSlopeT: number;
+
     /**
      * Whether p50 stays up across zero-traffic stretches (time drift) instead of recovering.
      * null when no stretch has traffic on both sides to compare.
@@ -129,9 +132,6 @@ export interface DerivationDiagnostics {
 
     /** Confidence in drift detection: "none" | "weak" | "strong" */
     driftConfidence: "none" | "weak" | "strong";
-
-    /** The low-load slot threshold used for baseline computation (% of peak RPS) */
-    lowLoadThresholdPct: number;
 
     /** True when the endpoint had too few slots to infer patterns; see MIN_SLOTS_FOR_STATS. */
     insufficientSlots: boolean;
@@ -166,18 +166,11 @@ export interface DerivedEndpointParams {
 
 export interface ParameterDeriverOptions {
     /**
-     * Minimum drift slope (ms/hour) to be considered a real drift, not noise.
-     * Compared against rawDriftSlopeMsPerHour, never against the per-slot slope.
+     * Minimum drift slope (ms/hour) worth simulating; the slope must also be significant
+     * (t ≥ 2). Compared against rawDriftSlopeMsPerHour, never against the per-slot slope.
      * Default: 2.0
      */
     driftDetectionThresholdMs?: number;
-
-    /**
-     * Low-load threshold as a fraction of peak RPS.
-     * Slots with RPS below (peak × threshold) are used for baseline.
-     * Default: 0.5
-     */
-    lowLoadThresholdPct?: number;
 
     /**
      * The REAL system's HPA settings, used to invert its scale-ups into capacityPerReplica.

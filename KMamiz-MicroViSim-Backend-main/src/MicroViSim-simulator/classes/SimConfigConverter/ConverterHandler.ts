@@ -48,24 +48,13 @@ export default class ConverterHandler extends IRequestHandler {
 
       const options = this.parseOptions<ConverterRunOptions>(req.body.options);
 
-      // Same threshold feeds both layers: Layer 1 actually applies it to the baseline
-      // computation, Layer 2's diagnostics.lowLoadThresholdPct just echoes it back —
-      // they must not be allowed to drift apart.
-      const lowLoadThresholdPct = options.lowLoadThresholdPct ?? 0.5;
-
-      // Layer 1 — slot duration is derived from the CSV's own sampling interval unless
-      // explicitly overridden; there is deliberately no "slotsPerHour" knob, since a
+      // Layer 1 — slot duration always comes from the CSV's own sampling interval; a
       // value contradicting the actual bucketing would silently corrupt the drift units.
-      const metrics = new MetricsExtractor().extract(
-        csvText,
-        lowLoadThresholdPct,
-        options.slotDurationSeconds,
-      );
+      const metrics = new MetricsExtractor().extract(csvText);
 
       // Layer 2
       const deriverOptions: ParameterDeriverOptions = {
         driftDetectionThresholdMs: options.driftDetectionThresholdMs ?? 2.0,
-        lowLoadThresholdPct,
         hpaTargetUtilization: options.hpaTargetUtilization ?? 0.7,
         hpaTolerance: options.hpaTolerance ?? 0.1,
       };
@@ -73,11 +62,7 @@ export default class ConverterHandler extends IRequestHandler {
 
       // Layer 3
       const serviceOptions: ConverterServiceOptions = {
-        searchRangePct: options.searchRangePct ?? 0.3,
-        searchSteps: options.searchSteps ?? 7,
         mapeWeights: options.mapeWeights,
-        spikeRatioThreshold: options.spikeRatioThreshold ?? 2.0,
-        loadCorrelationThreshold: options.loadCorrelationThreshold ?? 0.6,
         mapeSamplesPerCandidate: options.mapeSamplesPerCandidate ?? 3,
       };
       const result = new ConverterService(
@@ -165,22 +150,13 @@ export default class ConverterHandler extends IRequestHandler {
 // ─── Request option types (for documentation / frontend contract) ─────────────
 
 interface ConverterRunOptions {
-  // MetricsExtractor options
-  /** Force a bucket size instead of deriving one from the CSV's sampling interval. */
-  slotDurationSeconds?: number;
-
   // ParameterDeriver options
   driftDetectionThresholdMs?: number;
-  lowLoadThresholdPct?: number;
   /** The real system's HPA target and tolerance, used to invert its scale-ups. */
   hpaTargetUtilization?: number;
   hpaTolerance?: number;
 
   // ConverterService options
-  searchRangePct?: number;
-  searchSteps?: number;
   mapeWeights?: { latency: number; errorRate: number; rps: number };
-  spikeRatioThreshold?: number;
-  loadCorrelationThreshold?: number;
   mapeSamplesPerCandidate?: number;
 }

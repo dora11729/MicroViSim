@@ -14,7 +14,7 @@
  *   jitter      → high jitter (CV ≥ 0.2), no drift, no load correlation
  *   spike       → a slot's p95/p50 widens past threshold × the baseline's p95/p50
  *   gradualDrift → monotonically increasing p50 over time (drift detected)
- *   loadDriven  → strong positive correlation between RPS and p50 latency
+ *   loadDriven  → significant positive correlation between RPS and p50 (t ≥ 2)
  *   (loadDriven and gradualDrift both firing → partial correlation keeps the supported one(s))
  *
  * Multiple types can be combined (e.g. loadDriven + gradualDrift + spike), but only
@@ -52,6 +52,7 @@ import {
     slotsPerHourFor,
 } from "../../entities/TSimConfigConverter";
 import { MetricsExtractor } from "./MetricsExtractor";
+import { correlationT, pearsonCorrelation } from "./Stats";
 
 // ─── Simulator interface (injected, avoids circular import) ──────────────────
 
@@ -103,22 +104,8 @@ export interface SimulatorRunResult {
 // ─── Options ─────────────────────────────────────────────────────────────────
 
 export interface ConverterServiceOptions {
-    /** Grid search range as fraction of derived value. Default: 0.3 (±30%) */
-    searchRangePct?: number;
-
-    /** Number of steps per parameter in grid search. Default: 7 (odd = includes centre) */
-    searchSteps?: number;
-
     /** MAPE weights. Must sum to 1. Default: latency 0.5, errorRate 0.3, rps 0.2 */
     mapeWeights?: { latency: number; errorRate: number; rps: number };
-
-    /** Slot p95/p50 over baseline p95/p50 at which a slot counts as spiking. Default: 2.0 */
-    spikeRatioThreshold?: number;
-
-    /** Pearson r threshold for load-driven correlation. Default: 0.6 */
-    loadCorrelationThreshold?: number;
-
-    /** Jitter CV threshold for jitter vs stable selection. Default: 0.2 */
 
     /**
      * How many times to re-run the simulator per grid-search candidate, taking the median
@@ -131,22 +118,20 @@ export interface ConverterServiceOptions {
 }
 
 export class ConverterService {
-    private readonly searchRangePct: number;
-    private readonly searchSteps: number;
+    /** Grid search tries ±30% around the derived value in 7 steps; odd, so the centre is tried. */
+    private static readonly SEARCH_RANGE_PCT = 0.3;
+    private static readonly SEARCH_STEPS = 7;
+    /** Slot tail widening that counts as a spike: spikeMagnitude ≥ 1 cannot express less than 2×. */
+    private static readonly SPIKE_RATIO_THRESHOLD = 2.0;
+
     private readonly weights: { latency: number; errorRate: number; rps: number };
-    private readonly spikeRatioThreshold: number;
-    private readonly loadCorrelationThreshold: number;
     private readonly mapeSamplesPerCandidate: number;
 
     constructor(
         private readonly simulator: ISimulatorRunner,
         options: ConverterServiceOptions = {},
     ) {
-        this.searchRangePct = options.searchRangePct ?? 0.3;
-        this.searchSteps = options.searchSteps ?? 7;
         this.weights = options.mapeWeights ?? { latency: 0.5, errorRate: 0.3, rps: 0.2 };
-        this.spikeRatioThreshold = options.spikeRatioThreshold ?? 2.0;
-        this.loadCorrelationThreshold = options.loadCorrelationThreshold ?? 0.6;
         this.mapeSamplesPerCandidate = options.mapeSamplesPerCandidate ?? 3;
 
         this.validateOptions();
@@ -261,12 +246,14 @@ export class ConverterService {
 
         // 1. loadDriven and gradualDrift candidates; when both fire, partial correlation
         // decides which one the data actually supports.
-        const loadCorr = this.pearsonCorrelation(rpsValues, p50Values);
-        let keepLoad = loadCorr >= this.loadCorrelationThreshold;
+        const loadCorr = pearsonCorrelation(rpsValues, p50Values);
+        const loadT = correlationT(loadCorr, rpsValues.length - 2);
+        let keepLoad = loadCorr > 0 && loadT >= 2;
         let keepDrift = derived.hasDrift;
-        let loadReason = `RPS↔p50 Pearson r=${loadCorr.toFixed(2)} ≥ ${this.loadCorrelationThreshold}`;
+        let loadReason = `RPS↔p50 Pearson r=${loadCorr.toFixed(2)} (t=${loadT.toFixed(1)} ≥ 2)`;
         let driftReason =
             `drift slope=${derived.diagnostics.rawDriftSlopeMsPerHour.toFixed(1)} ms/hr ` +
+            `(t=${derived.diagnostics.driftSlopeT.toFixed(1)} ≥ 2) ` +
             `(confidence: ${derived.diagnostics.driftConfidence}, mode: ${derived.driftMode})`;
         let driftRatePerSlot: number | undefined;
 
@@ -295,10 +282,10 @@ export class ConverterService {
 
         // 2. spike: any slot's tail widens past threshold × the baseline's
         const maxSpikeRatio = Math.max(0, ...this.tailWideningBySlot(observed));
-        if (maxSpikeRatio >= this.spikeRatioThreshold) {
+        if (maxSpikeRatio >= ConverterService.SPIKE_RATIO_THRESHOLD) {
             types.push("spike");
             reasons["spike"] =
-                `max slot p95/p50 ÷ baseline p95/p50=${maxSpikeRatio.toFixed(1)} ≥ ${this.spikeRatioThreshold}`;
+                `max slot p95/p50 ÷ baseline p95/p50=${maxSpikeRatio.toFixed(1)} ≥ ${ConverterService.SPIKE_RATIO_THRESHOLD}`;
         }
 
         // 3. gradualDrift: Layer 2 drift detection (thresholded on the ms/hour slope)
@@ -354,7 +341,7 @@ export class ConverterService {
         driftRatePerSlot: number;
     } {
         const n = p50.length;
-        const rpsTimeCorr = this.pearsonCorrelation(rps, time);
+        const rpsTimeCorr = pearsonCorrelation(rps, time);
         if (n <= 3 || 1 - rpsTimeCorr ** 2 < 1e-9) {
             const note = `RPS and time move together (r=${rpsTimeCorr.toFixed(2)}, n=${n}), so load and drift cannot be separated`;
             return { keepLoad: true, keepDrift: false, loadNote: note, driftNote: "not separable from load", driftRatePerSlot: 0 };
@@ -362,10 +349,10 @@ export class ConverterService {
 
         const p50WithoutRps = this.residualsAfter(p50, rps);
         const timeWithoutRps = this.residualsAfter(time, rps);
-        const partialLoad = this.pearsonCorrelation(this.residualsAfter(p50, time), this.residualsAfter(rps, time));
-        const partialDrift = this.pearsonCorrelation(p50WithoutRps, timeWithoutRps);
-        const tLoad = this.correlationT(partialLoad, n - 3);
-        const tDrift = this.correlationT(partialDrift, n - 3);
+        const partialLoad = pearsonCorrelation(this.residualsAfter(p50, time), this.residualsAfter(rps, time));
+        const partialDrift = pearsonCorrelation(p50WithoutRps, timeWithoutRps);
+        const tLoad = correlationT(partialLoad, n - 3);
+        const tDrift = correlationT(partialDrift, n - 3);
         const loadSignificant = partialLoad > 0 && tLoad >= 2;
         const driftSignificant = partialDrift > 0 && tDrift >= 2;
 
@@ -405,10 +392,6 @@ export class ConverterService {
         return sxx === 0 ? 0 : x.reduce((s, v, i) => s + v * y[i], 0) / sxx;
     }
 
-    /** Significance of a correlation: t = r·√df / √(1 − r²). */
-    private correlationT(r: number, df: number): number {
-        return 1 - r ** 2 <= 0 ? Math.sign(r) * Infinity : r * Math.sqrt(df) / Math.sqrt(1 - r ** 2);
-    }
 
     // ─── Delay array builder ───────────────────────────────────────────────────
 
@@ -511,7 +494,7 @@ export class ConverterService {
         observed: EndpointObservedMetrics,
     ): { spikeMagnitude: number; spikeProbability: number; spikeDuration: number } {
         const widening = this.tailWideningBySlot(observed);
-        const isSpiking = widening.map(w => w >= this.spikeRatioThreshold);
+        const isSpiking = widening.map(w => w >= ConverterService.SPIKE_RATIO_THRESHOLD);
         const spikingCount = isSpiking.filter(Boolean).length;
         const realSlotCount = observed.slotStats.filter(s => !s.isGap).length;
 
@@ -762,14 +745,14 @@ export class ConverterService {
         derived: DerivedEndpointParams,
         initialDelays: TSimulationEndpointDelay[],
     ): { bestDelays: TSimulationEndpointDelay[]; bestCapacity: number; bestMape: MapeScores } {
-        const latencyRange = this.buildSearchRange(derived.latencyMs, this.searchRangePct, this.searchSteps);
+        const latencyRange = this.buildSearchRange(derived.latencyMs, ConverterService.SEARCH_RANGE_PCT, ConverterService.SEARCH_STEPS);
 
         // capacityPerReplica only ever reaches LatencySimulator.computeLoadDriven. With no
         // loadDriven entry in the delay array it is read and discarded, so searching it is
-        // searchSteps identical simulations whose winner is decided by simulator noise.
+        // SEARCH_STEPS identical simulations whose winner is decided by simulator noise.
         const searchesCapacity = initialDelays.some(d => d.type === "loadDriven");
         const capacityRange = searchesCapacity
-            ? this.buildSearchRange(derived.capacityPerReplica, this.searchRangePct, this.searchSteps)
+            ? this.buildSearchRange(derived.capacityPerReplica, ConverterService.SEARCH_RANGE_PCT, ConverterService.SEARCH_STEPS)
             : [derived.capacityPerReplica];
 
         let bestDelays = initialDelays;
@@ -997,17 +980,9 @@ export class ConverterService {
      * directly from HTTP request options via ConverterHandler, so this is a real
      * trust boundary). Throws a clear Error — ConverterHandler's catch already turns
      * that into a 400 response — instead of letting bad options silently corrupt the
-     * grid search (e.g. searchSteps <= 0 makes buildSearchRange return an empty range,
-     * so the loop in gridSearch never runs and every endpoint's mape stays stuck at
-     * the Infinity sentinel).
+     * grid search scoring.
      */
     private validateOptions(): void {
-        if (!Number.isInteger(this.searchSteps) || this.searchSteps < 1) {
-            throw new Error(`searchSteps must be a positive integer, got ${this.searchSteps}.`);
-        }
-        if (!(this.searchRangePct > 0)) {
-            throw new Error(`searchRangePct must be greater than 0, got ${this.searchRangePct}.`);
-        }
         if (!Number.isInteger(this.mapeSamplesPerCandidate) || this.mapeSamplesPerCandidate < 1) {
             throw new Error(`mapeSamplesPerCandidate must be a positive integer, got ${this.mapeSamplesPerCandidate}.`);
         }
@@ -1029,29 +1004,6 @@ export class ConverterService {
     private isConstant(values: number[]): boolean {
         if (values.length < 2) return true;
         return values.every(v => v === values[0]);
-    }
-
-    /**
-     * Pearson correlation coefficient between two arrays.
-     */
-    private pearsonCorrelation(x: number[], y: number[]): number {
-        const n = Math.min(x.length, y.length);
-        if (n < 2) return 0;
-
-        const meanX = x.slice(0, n).reduce((s, v) => s + v, 0) / n;
-        const meanY = y.slice(0, n).reduce((s, v) => s + v, 0) / n;
-
-        let num = 0, denX = 0, denY = 0;
-        for (let i = 0; i < n; i++) {
-            const dx = x[i] - meanX;
-            const dy = y[i] - meanY;
-            num += dx * dy;
-            denX += dx * dx;
-            denY += dy * dy;
-        }
-
-        const den = Math.sqrt(denX * denY);
-        return den === 0 ? 0 : num / den;
     }
 
     private coefficientOfVariation(values: number[], normalizeBy: number): number {

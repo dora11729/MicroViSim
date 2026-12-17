@@ -89,29 +89,16 @@ const TYPE_COLOR: Record<
 const DEFAULT_OPTIONS: Required<
   Pick<
     ConverterRunOptions,
-    | "slotDurationSeconds"
     | "driftDetectionThresholdMs"
-    | "lowLoadThresholdPct"
     | "hpaTargetUtilization"
     | "hpaTolerance"
-    | "searchRangePct"
-    | "searchSteps"
-    | "spikeRatioThreshold"
-    | "loadCorrelationThreshold"
   >
 > & {
   mapeWeights: { latency: string; errorRate: string; rps: string };
 } = {
-  // 0 = derive the bucket size from the CSV's own sampling interval (the normal case).
-  slotDurationSeconds: 0,
   driftDetectionThresholdMs: 2.0,
-  lowLoadThresholdPct: 0.5,
   hpaTargetUtilization: 0.7,
   hpaTolerance: 0.1,
-  searchRangePct: 0.3,
-  searchSteps: 7,
-  spikeRatioThreshold: 2.0,
-  loadCorrelationThreshold: 0.6,
   mapeWeights: { latency: "0.5", errorRate: "0.3", rps: "0.2" },
 };
 
@@ -164,16 +151,9 @@ function buildRunOptions(form: typeof DEFAULT_OPTIONS): ConverterRunOptions {
   }
 
   return {
-    // Omit entirely when 0 so the backend derives it from the data.
-    ...(form.slotDurationSeconds > 0 ? { slotDurationSeconds: form.slotDurationSeconds } : {}),
     driftDetectionThresholdMs: form.driftDetectionThresholdMs,
-    lowLoadThresholdPct: form.lowLoadThresholdPct,
     hpaTargetUtilization: form.hpaTargetUtilization,
     hpaTolerance: form.hpaTolerance,
-    searchRangePct: form.searchRangePct,
-    searchSteps: form.searchSteps,
-    spikeRatioThreshold: form.spikeRatioThreshold,
-    loadCorrelationThreshold: form.loadCorrelationThreshold,
     mapeWeights: weights,
   };
 }
@@ -536,18 +516,7 @@ export default function Converter() {
                 </AccordionSummary>
                 <AccordionDetails>
                   <Grid container spacing={2}>
-                    <Grid item xs={12} sm={6}>
-                      <TextField
-                        label="slotDurationSeconds"
-                        size="small"
-                        fullWidth
-                        type="number"
-                        value={options.slotDurationSeconds}
-                        onChange={(e) => updateOption("slotDurationSeconds", parseInt(e.target.value, 10) || 0)}
-                        helperText="0 = derive from the CSV's sampling interval (recommended)"
-                      />
-                    </Grid>
-                    <Grid item xs={12} sm={6}>
+                    <Grid item xs={12} sm={4}>
                       <TextField
                         label="driftDetectionThresholdMs"
                         size="small"
@@ -558,23 +527,10 @@ export default function Converter() {
                         onChange={(e) =>
                           updateOption("driftDetectionThresholdMs", parseFloat(e.target.value) || 2)
                         }
+                        helperText="Minimum ms/hour worth simulating; the trend must also be significant"
                       />
                     </Grid>
-                    <Grid item xs={12} sm={6}>
-                      <TextField
-                        label="lowLoadThresholdPct"
-                        size="small"
-                        fullWidth
-                        type="number"
-                        inputProps={{ step: 0.05, min: 0, max: 1 }}
-                        value={options.lowLoadThresholdPct}
-                        onChange={(e) =>
-                          updateOption("lowLoadThresholdPct", parseFloat(e.target.value) || 0.5)
-                        }
-                        helperText="Fraction of peak RPS used for baseline hours"
-                      />
-                    </Grid>
-                    <Grid item xs={12} sm={6}>
+                    <Grid item xs={12} sm={4}>
                       <TextField
                         label="hpaTargetUtilization"
                         size="small"
@@ -585,10 +541,9 @@ export default function Converter() {
                         onChange={(e) =>
                           updateOption("hpaTargetUtilization", parseFloat(e.target.value) || 0.7)
                         }
-                        helperText="Real system's HPA target, for inverting capacityPerReplica"
                       />
                     </Grid>
-                    <Grid item xs={12} sm={6}>
+                    <Grid item xs={12} sm={4}>
                       <TextField
                         label="hpaTolerance"
                         size="small"
@@ -600,7 +555,6 @@ export default function Converter() {
                           const v = parseFloat(e.target.value);
                           updateOption("hpaTolerance", Number.isNaN(v) ? 0.1 : v);
                         }}
-                        helperText="Kubernetes default 0.1 (controller-wide, not in the HPA manifest)"
                       />
                     </Grid>
                   </Grid>
@@ -610,61 +564,11 @@ export default function Converter() {
               <Accordion disableGutters sx={{ mt: 1 }}>
                 <AccordionSummary expandIcon={<ExpandMoreIcon />}>
                   <Typography variant="body2" fontWeight={600}>
-                    Search & scoring options (Layer 3)
+                    Scoring options (Layer 3)
                   </Typography>
                 </AccordionSummary>
                 <AccordionDetails>
                   <Grid container spacing={2}>
-                    <Grid item xs={12} sm={4}>
-                      <TextField
-                        label="searchRangePct"
-                        size="small"
-                        fullWidth
-                        type="number"
-                        inputProps={{ step: 0.05, min: 0, max: 1 }}
-                        value={options.searchRangePct}
-                        onChange={(e) =>
-                          updateOption("searchRangePct", parseFloat(e.target.value) || 0.3)
-                        }
-                        helperText="Grid search ± range"
-                      />
-                    </Grid>
-                    <Grid item xs={12} sm={4}>
-                      <TextField
-                        label="searchSteps"
-                        size="small"
-                        fullWidth
-                        type="number"
-                        value={options.searchSteps}
-                        onChange={(e) => updateOption("searchSteps", parseInt(e.target.value, 10) || 7)}
-                      />
-                    </Grid>
-                    <Grid item xs={12} sm={4}>
-                      <TextField
-                        label="spikeRatioThreshold"
-                        size="small"
-                        fullWidth
-                        type="number"
-                        inputProps={{ step: 0.1 }}
-                        value={options.spikeRatioThreshold}
-                        onChange={(e) =>
-                          updateOption("spikeRatioThreshold", parseFloat(e.target.value) || 2)
-                        }
-                      />
-                    </Grid>
-                    <Grid item xs={12} sm={6}>
-                      <TextField
-                        label="loadCorrelationThreshold"
-                        size="small"
-                        fullWidth
-                        type="number"
-                        inputProps={{ step: 0.05, min: 0, max: 1 }}
-                        value={options.loadCorrelationThreshold}
-                        onChange={(e) =>
-                          updateOption("loadCorrelationThreshold", parseFloat(e.target.value) || 0.6)
-                        }
-                      />
-                    </Grid>
                     <Grid item xs={12} sm={4}>
                       <TextField
                         label="MAPE weight: latency"

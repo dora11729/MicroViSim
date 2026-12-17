@@ -52,18 +52,11 @@ export interface ConverterResult {
 }
 
 export interface ConverterRunOptions {
-  /** Force a bucket size instead of deriving one from the CSV's sampling interval. */
-  slotDurationSeconds?: number;
   driftDetectionThresholdMs?: number;
-  lowLoadThresholdPct?: number;
   /** The real system's HPA target and tolerance, used to invert its scale-ups. */
   hpaTargetUtilization?: number;
   hpaTolerance?: number;
-  searchRangePct?: number;
-  searchSteps?: number;
   mapeWeights?: { latency: number; errorRate: number; rps: number };
-  spikeRatioThreshold?: number;
-  loadCorrelationThreshold?: number;
   mapeSamplesPerCandidate?: number;
 }
 

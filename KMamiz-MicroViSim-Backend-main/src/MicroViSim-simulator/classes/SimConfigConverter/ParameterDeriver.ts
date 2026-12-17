@@ -33,6 +33,7 @@ import {
   slotsPerHourFor,
 } from "../../entities/TSimConfigConverter";
 import { MetricsExtractor } from "./MetricsExtractor";
+import { correlationT, pearsonCorrelation } from "./Stats";
 
 export class ParameterDeriver {
   // Assumed estimate, not derived from data: a never-scaled service's capacity is only
@@ -40,13 +41,11 @@ export class ParameterDeriver {
   private static readonly NO_SCALE_HEADROOM = 1.2;
 
   private readonly driftThreshold: number;
-  private readonly lowLoadThresholdPct: number;
   private readonly hpaTargetUtilization: number;
   private readonly hpaTolerance: number;
 
   constructor(options: ParameterDeriverOptions = {}) {
     this.driftThreshold     = options.driftDetectionThresholdMs ?? 2.0;
-    this.lowLoadThresholdPct = options.lowLoadThresholdPct ?? 0.5;
     this.hpaTargetUtilization = options.hpaTargetUtilization ?? 0.7;
     this.hpaTolerance         = options.hpaTolerance ?? 0.1;
 
@@ -198,7 +197,6 @@ export class ParameterDeriver {
 
     const baseDiagnostics = {
       rpsCoeffOfVariation: rpsCV,
-      lowLoadThresholdPct: this.lowLoadThresholdPct,
     };
 
     // Too few slots to fit a trend to.
@@ -210,6 +208,7 @@ export class ParameterDeriver {
         diagnostics: {
           ...baseDiagnostics,
           rawDriftSlopeMsPerHour: 0,
+          driftSlopeT: 0,
           isDriftPersistent: null,
           driftConfidence: "none",
           insufficientSlots: true,
@@ -219,7 +218,14 @@ export class ParameterDeriver {
 
     // The ONLY value that gets thresholded, and the only one in diagnostics.
     const slopeMsPerHour = m.driftSlopeMsPerSlot * slotsPerHour;
-    const isPositiveDrift = slopeMsPerHour > this.driftThreshold;
+    // The threshold says the trend is worth simulating; t ≥ 2 says it is not noise.
+    // Gap slots carry p50 forward, so counting them would inflate n and t.
+    const observedIdx = m.slotStats.flatMap((s, i) => (s.isGap ? [] : [i]));
+    const driftSlopeT = correlationT(
+      pearsonCorrelation(observedIdx, observedIdx.map(i => m.slotStats[i].p50Ms)),
+      observedIdx.length - 2,
+    );
+    const isPositiveDrift = slopeMsPerHour > this.driftThreshold && driftSlopeT >= 2;
 
     // Gap detection walks the FULL array: adjacency is the whole point.
     const isDriftPersistent = this.checkDriftPersistence(m.slotStats);
@@ -254,6 +260,7 @@ export class ParameterDeriver {
       diagnostics: {
         ...baseDiagnostics,
         rawDriftSlopeMsPerHour: slopeMsPerHour,
+        driftSlopeT,
         isDriftPersistent,
         driftConfidence,
         insufficientSlots: false,

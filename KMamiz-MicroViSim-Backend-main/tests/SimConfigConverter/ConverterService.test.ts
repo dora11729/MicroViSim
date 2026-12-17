@@ -406,6 +406,18 @@ describe("ConverterService spike", () => {
   });
 });
 
+describe("ConverterService loadDriven", () => {
+  it("needs a significant correlation, not just a large r", () => {
+    // r = 0.70 over 6 slots: t = 1.98 < 2
+    const rps = [10, 30, 20, 40, 15, 35];
+    const p50 = [106, 114, 102, 118, 104, 106];
+    const { config } = convert(buildCsv(rps.map((r, i) => ({
+      offsetSeconds: i * 60, rps: r, p50Ms: p50[i], p95Ms: p50[i] * 1.5, errorRate: 0,
+    }))));
+    expect(config.selectedTypes).toEqual(["jitter"]);
+  });
+});
+
 describe("ConverterService load vs drift", () => {
   it("keeps only loadDriven when p50 follows RPS", () => {
     const { config } = loadVsDrift(rampRps, rps => 100 + 2 * rps);

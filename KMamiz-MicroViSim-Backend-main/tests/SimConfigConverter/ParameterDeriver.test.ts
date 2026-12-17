@@ -109,6 +109,17 @@ describe("ParameterDeriver latencyMs / jitterMs", () => {
   });
 });
 
+describe("ParameterDeriver drift detection", () => {
+  it("ignores a slope that noise explains", () => {
+    // +14.5 ms/hr clears the 2 ms/hr threshold, but t ≈ 0.3
+    expect(driftOf([100, 112, 94, 106, 97, 111, 95, 104, 103, 108]).hasDrift).toBe(false);
+  });
+
+  it("detects a steady rise", () => {
+    expect(driftOf([100, 103, 101, 105, 104, 108, 107, 111, 110, 114]).hasDrift).toBe(true);
+  });
+});
+
 describe("ParameterDeriver driftMode", () => {
   it("recovers when p50 drops after a multi-slot idle stretch", () => {
     expect(driftOf([100, 120, 140, null, null, null, 130, 150]))

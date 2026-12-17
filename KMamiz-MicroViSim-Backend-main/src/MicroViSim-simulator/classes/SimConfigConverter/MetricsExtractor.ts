@@ -31,7 +31,7 @@ interface ServiceLoad {
 export class MetricsExtractor {
   /**
    * Hard ceiling on slots per endpoint. Grid-search cost is
-   * O(slotCount × searchSteps² × mapeSamplesPerCandidate), so this bounds a whole run.
+   * O(slotCount × SEARCH_STEPS² × mapeSamplesPerCandidate), so this bounds a whole run.
    */
   static readonly MAX_SLOTS = 120;
 
@@ -52,19 +52,21 @@ export class MetricsExtractor {
   static readonly ABSOLUTE_MIN_SLOT_SECONDS = 1;
 
   /**
+   * Slots below this fraction of peak RPS form the baseline (latencyMs/jitterMs), keeping
+   * queueing delay — loadDriven's job — out of the resting latency. Not user-tunable:
+   * there is no principled value to pick, and the grid search absorbs a rough baseline.
+   */
+  static readonly LOW_LOAD_FRACTION = 0.5;
+
+  /**
    * Main entry point.
    * @param csvText - Raw text content of the standard MicroViSim CSV file.
-   * @param lowLoadThresholdPct - Slots with RPS below (peak × this) are used for the
-   *   baseline (latencyMs/jitterMs) computation. Must match what's passed to
-   *   ParameterDeriver so its diagnostics.lowLoadThresholdPct reflects what was
-   *   actually applied here, rather than a value that was only ever echoed back.
    * @param slotDurationSecondsOverride - Force a specific slot duration instead of
    *   deriving one from the data.
    * @returns Map keyed by "service::endpoint"
    */
   extract(
     csvText: string,
-    lowLoadThresholdPct: number = 0.5,
     slotDurationSecondsOverride?: number,
   ): Map<string, EndpointObservedMetrics> {
     const rows = this.parseCsv(csvText);
@@ -78,7 +80,7 @@ export class MetricsExtractor {
     const result = new Map<string, EndpointObservedMetrics>();
     for (const [key, endpointRows] of grouped.entries()) {
       const load = serviceLoads.get(endpointRows[0].service)!;
-      result.set(key, this.deriveEndpointMetrics(endpointRows, lowLoadThresholdPct, grid, load));
+      result.set(key, this.deriveEndpointMetrics(endpointRows, grid, load));
     }
 
     return result;
@@ -293,7 +295,6 @@ export class MetricsExtractor {
 
   private deriveEndpointMetrics(
     rows: RawMetricRow[],
-    lowLoadThresholdPct: number,
     grid: SlotGrid,
     serviceLoad: ServiceLoad,
   ): EndpointObservedMetrics {
@@ -310,7 +311,7 @@ export class MetricsExtractor {
     // ignore gap slots — whose p50/p95 are carried forward and whose errorRate is a
     // synthetic 0.
     const realSlots = slotStats.filter(s => !s.isGap);
-    const lowLoadSlots = realSlots.filter(s => s.rps < peakRps * lowLoadThresholdPct);
+    const lowLoadSlots = realSlots.filter(s => s.rps < peakRps * MetricsExtractor.LOW_LOAD_FRACTION);
     const baselineSlots = lowLoadSlots.length > 0 ? lowLoadSlots : realSlots;
 
     const baselineP50Ms = this.median(baselineSlots.map(s => s.p50Ms));

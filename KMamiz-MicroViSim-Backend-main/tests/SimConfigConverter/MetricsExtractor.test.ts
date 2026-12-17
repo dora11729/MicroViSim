@@ -133,7 +133,7 @@ describe("MetricsExtractor slot grid selection", () => {
 
   it("honours an explicit slot duration override", () => {
     const csv = buildEvenCsv(60, 60);
-    const m = new MetricsExtractor().extract(csv, 0.5, 300).get(KEY)!;
+    const m = new MetricsExtractor().extract(csv, 300).get(KEY)!;
 
     expect(m.slotDurationSeconds).toBe(300);
     expect(m.slotGridReason).toMatch(/explicit/);
