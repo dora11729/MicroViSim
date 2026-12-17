@@ -147,7 +147,7 @@ describe("ParameterDeriver driftMode", () => {
  * Regression tests for the drift UNIT trap.
  *
  * MetricsExtractor regresses p50 over the slot INDEX, so its raw slope is ms per SLOT.
- * driftDetectionThresholdMs is documented in ms/HOUR. If the raw per-slot slope were
+ * The drift floor is in ms/HOUR. If the raw per-slot slope were
  * thresholded directly, drift detection would silently depend on how fast the CSV was
  * sampled: a genuine 120 ms/hour drift is only a 2 ms/slot slope at 1-minute resolution,
  * landing right on the default 2.0 threshold instead of 60x above it.

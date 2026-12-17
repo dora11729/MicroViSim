@@ -52,7 +52,6 @@ export interface ConverterResult {
 }
 
 export interface ConverterRunOptions {
-  driftDetectionThresholdMs?: number;
   /** The real system's HPA target and tolerance, used to invert its scale-ups. */
   hpaTargetUtilization?: number;
   hpaTolerance?: number;

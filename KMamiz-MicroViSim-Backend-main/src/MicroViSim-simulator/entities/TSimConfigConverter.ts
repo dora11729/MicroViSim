@@ -110,8 +110,7 @@ export interface DerivationDiagnostics {
     /**
      * Drift slope normalised to ms/HOUR (= driftSlopeMsPerSlot × slotsPerHour).
      *
-     * This is the ONLY value ever compared against driftDetectionThresholdMs, which is
-     * documented in ms/hour. Comparing the raw per-slot slope instead would make drift
+     * This is the ONLY value ever compared against the drift floor, which is in ms/hour. Comparing the raw per-slot slope instead would make drift
      * detection depend on the CSV's sampling rate: a genuine 120 ms/hour drift is a
      * 2 ms/slot slope at 1-minute resolution, which would sit right on the default 2.0
      * threshold instead of 60× above it.
@@ -165,13 +164,6 @@ export interface DerivedEndpointParams {
 }
 
 export interface ParameterDeriverOptions {
-    /**
-     * Minimum drift slope (ms/hour) worth simulating; the slope must also be significant
-     * (t ≥ 2). Compared against rawDriftSlopeMsPerHour, never against the per-slot slope.
-     * Default: 2.0
-     */
-    driftDetectionThresholdMs?: number;
-
     /**
      * The REAL system's HPA settings, used to invert its scale-ups into capacityPerReplica.
      * Not MicroViSim's — the data was produced by the real HPA.

@@ -54,7 +54,6 @@ export default class ConverterHandler extends IRequestHandler {
 
       // Layer 2
       const deriverOptions: ParameterDeriverOptions = {
-        driftDetectionThresholdMs: options.driftDetectionThresholdMs ?? 2.0,
         hpaTargetUtilization: options.hpaTargetUtilization ?? 0.7,
         hpaTolerance: options.hpaTolerance ?? 0.1,
       };
@@ -151,7 +150,6 @@ export default class ConverterHandler extends IRequestHandler {
 
 interface ConverterRunOptions {
   // ParameterDeriver options
-  driftDetectionThresholdMs?: number;
   /** The real system's HPA target and tolerance, used to invert its scale-ups. */
   hpaTargetUtilization?: number;
   hpaTolerance?: number;

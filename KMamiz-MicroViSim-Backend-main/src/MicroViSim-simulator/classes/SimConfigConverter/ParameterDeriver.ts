@@ -40,12 +40,13 @@ export class ParameterDeriver {
   // bounded from below. Revisit once more measurements are available.
   private static readonly NO_SCALE_HEADROOM = 1.2;
 
-  private readonly driftThreshold: number;
+  /** Drift below this is too small to be worth simulating; t ≥ 2 separately rules out noise. */
+  private static readonly MIN_DRIFT_MS_PER_HOUR = 2.0;
+
   private readonly hpaTargetUtilization: number;
   private readonly hpaTolerance: number;
 
   constructor(options: ParameterDeriverOptions = {}) {
-    this.driftThreshold     = options.driftDetectionThresholdMs ?? 2.0;
     this.hpaTargetUtilization = options.hpaTargetUtilization ?? 0.7;
     this.hpaTolerance         = options.hpaTolerance ?? 0.1;
 
@@ -163,7 +164,7 @@ export class ParameterDeriver {
    * ── UNITS (the subtle part) ────────────────────────────────────────────────
    * MetricsExtractor regresses p50 over the slot INDEX, so `driftSlopeMsPerSlot` is
    * ms per calibration slot, whose wall-clock length depends on the CSV's sampling
-   * rate. `driftDetectionThresholdMs` is documented in ms/HOUR. Comparing the raw
+   * rate. `MIN_DRIFT_MS_PER_HOUR` is in ms/HOUR. Comparing the raw
    * per-slot slope against it would make drift detection depend on sampling rate: a
    * genuine 120 ms/hour drift is only a 2 ms/slot slope at 1-minute resolution, landing
    * right on the default 2.0 threshold instead of 60× above it.
@@ -225,7 +226,7 @@ export class ParameterDeriver {
       pearsonCorrelation(observedIdx, observedIdx.map(i => m.slotStats[i].p50Ms)),
       observedIdx.length - 2,
     );
-    const isPositiveDrift = slopeMsPerHour > this.driftThreshold && driftSlopeT >= 2;
+    const isPositiveDrift = slopeMsPerHour > ParameterDeriver.MIN_DRIFT_MS_PER_HOUR && driftSlopeT >= 2;
 
     // Gap detection walks the FULL array: adjacency is the whole point.
     const isDriftPersistent = this.checkDriftPersistence(m.slotStats);
@@ -237,7 +238,7 @@ export class ParameterDeriver {
       // A trend fitted entirely inside one hour is not evidence of an hourly trend,
       // however steep it looks — the emitted per-hour rate is pure extrapolation.
       driftConfidence = "weak";
-    } else if (slopeMsPerHour < this.driftThreshold * 3) {
+    } else if (slopeMsPerHour < ParameterDeriver.MIN_DRIFT_MS_PER_HOUR * 3) {
       driftConfidence = "weak";
     } else {
       driftConfidence = "strong";

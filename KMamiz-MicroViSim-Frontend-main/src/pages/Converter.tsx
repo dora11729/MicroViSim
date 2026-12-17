@@ -89,14 +89,12 @@ const TYPE_COLOR: Record<
 const DEFAULT_OPTIONS: Required<
   Pick<
     ConverterRunOptions,
-    | "driftDetectionThresholdMs"
     | "hpaTargetUtilization"
     | "hpaTolerance"
   >
 > & {
   mapeWeights: { latency: string; errorRate: string; rps: string };
 } = {
-  driftDetectionThresholdMs: 2.0,
   hpaTargetUtilization: 0.7,
   hpaTolerance: 0.1,
   mapeWeights: { latency: "0.5", errorRate: "0.3", rps: "0.2" },
@@ -151,7 +149,6 @@ function buildRunOptions(form: typeof DEFAULT_OPTIONS): ConverterRunOptions {
   }
 
   return {
-    driftDetectionThresholdMs: form.driftDetectionThresholdMs,
     hpaTargetUtilization: form.hpaTargetUtilization,
     hpaTolerance: form.hpaTolerance,
     mapeWeights: weights,
@@ -516,21 +513,7 @@ export default function Converter() {
                 </AccordionSummary>
                 <AccordionDetails>
                   <Grid container spacing={2}>
-                    <Grid item xs={12} sm={4}>
-                      <TextField
-                        label="driftDetectionThresholdMs"
-                        size="small"
-                        fullWidth
-                        type="number"
-                        inputProps={{ step: 0.1 }}
-                        value={options.driftDetectionThresholdMs}
-                        onChange={(e) =>
-                          updateOption("driftDetectionThresholdMs", parseFloat(e.target.value) || 2)
-                        }
-                        helperText="Minimum ms/hour worth simulating; the trend must also be significant"
-                      />
-                    </Grid>
-                    <Grid item xs={12} sm={4}>
+                    <Grid item xs={12} sm={6}>
                       <TextField
                         label="hpaTargetUtilization"
                         size="small"
@@ -543,7 +526,7 @@ export default function Converter() {
                         }
                       />
                     </Grid>
-                    <Grid item xs={12} sm={4}>
+                    <Grid item xs={12} sm={6}>
                       <TextField
                         label="hpaTolerance"
                         size="small"
