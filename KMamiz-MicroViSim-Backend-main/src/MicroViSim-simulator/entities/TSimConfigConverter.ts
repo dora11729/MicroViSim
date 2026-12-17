@@ -59,6 +59,12 @@ export interface SlotGrid {
     reason: string;
 }
 
+export interface ServiceScaleUp {
+    /** Service RPS at the last sample before the replica count increased. */
+    rps: number;
+    replicasBefore: number;
+}
+
 /** Derived summary for a single endpoint, used by ParameterDeriver */
 export interface EndpointObservedMetrics {
     service: string;
@@ -76,10 +82,13 @@ export interface EndpointObservedMetrics {
 
     baselineP50Ms: number;      // median p50 during low-load, non-gap slots
     baselineP95Ms: number;      // median p95 during low-load, non-gap slots
-    baselineJitterMs: number;   // baselineP95 - baselineP50
     peakRps: number;
-    replicaCountAtPeak: number;
-    medianErrorRate: number;    // median over non-gap slots only
+    meanErrorRate: number;      // mean over non-gap slots only
+
+    /** HPA scale-ups of this endpoint's service; RPS is summed across the service's endpoints. */
+    serviceScaleUps: ServiceScaleUp[];
+    /** max over time of serviceRps / replicas — bounds capacity when the service never scaled up. */
+    serviceMaxRpsPerReplica: number;
 
     /**
      * OLS slope of p50 over the slot index — i.e. ms per SLOT, not per hour.
@@ -109,8 +118,11 @@ export interface DerivationDiagnostics {
      */
     rawDriftSlopeMsPerHour: number;
 
-    /** Whether the drift pattern looks monotonic (true) or sawtooth/intermittent (false) */
-    isDriftMonotonic: boolean;
+    /**
+     * Whether p50 stays up across zero-traffic stretches (time drift) instead of recovering.
+     * null when no stretch has traffic on both sides to compare.
+     */
+    isDriftPersistent: boolean | null;
 
     /** Coefficient of variation of RPS — high CV means bursty traffic */
     rpsCoeffOfVariation: number;
@@ -123,6 +135,10 @@ export interface DerivationDiagnostics {
 
     /** True when the endpoint had too few slots to infer patterns; see MIN_SLOTS_FOR_STATS. */
     insufficientSlots: boolean;
+
+    /** "scale-up": inverted from observed HPA scale-ups; "no-scale-bound": lower bound, service never scaled. */
+    capacitySource: "scale-up" | "no-scale-bound";
+    scaleUpCount: number;
 }
 
 /**
@@ -150,14 +166,6 @@ export interface DerivedEndpointParams {
 
 export interface ParameterDeriverOptions {
     /**
-     * Fan-out correction factor per service.
-     * If k6 CSV RPS includes internal fan-out calls, divide by this factor
-     * before deriving capacityPerReplica.
-     * Key: service name, Value: fan-out multiplier (≥1).
-     */
-    fanOutFactors?: Record<string, number>;
-
-    /**
      * Minimum drift slope (ms/hour) to be considered a real drift, not noise.
      * Compared against rawDriftSlopeMsPerHour, never against the per-slot slope.
      * Default: 2.0
@@ -170,6 +178,16 @@ export interface ParameterDeriverOptions {
      * Default: 0.5
      */
     lowLoadThresholdPct?: number;
+
+    /**
+     * The REAL system's HPA settings, used to invert its scale-ups into capacityPerReplica.
+     * Not MicroViSim's — the data was produced by the real HPA.
+     * Kubernetes' tolerance is the controller-wide --horizontal-pod-autoscaler-tolerance,
+     * so it applies even though HPA manifests don't mention it.
+     * Defaults: targetUtilization 0.7, tolerance 0.1 (Kubernetes default)
+     */
+    hpaTargetUtilization?: number;
+    hpaTolerance?: number;
 }
 
 // ─── Layer 3：ConverterService ──────────────────────────────────────────────

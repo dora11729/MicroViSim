@@ -19,8 +19,14 @@ import {
   TimeSlotStats,
   SlotGrid,
   EndpointObservedMetrics,
+  ServiceScaleUp,
 } from "../../entities/TSimConfigConverter";
 import { parseCsvLine } from "./CsvLineParser";
+
+interface ServiceLoad {
+  scaleUps: ServiceScaleUp[];
+  maxRpsPerReplica: number;
+}
 
 export class MetricsExtractor {
   /**
@@ -67,10 +73,12 @@ export class MetricsExtractor {
     // One grid for the whole CSV so every endpoint shares the same slot DURATION and
     // per-slot units stay comparable. Each endpoint still gets its own WINDOW below.
     const grid = this.chooseSlotGrid(rows, slotDurationSecondsOverride);
+    const serviceLoads = this.deriveServiceLoads(rows, grid.slotDurationSeconds);
 
     const result = new Map<string, EndpointObservedMetrics>();
     for (const [key, endpointRows] of grouped.entries()) {
-      result.set(key, this.deriveEndpointMetrics(endpointRows, lowLoadThresholdPct, grid));
+      const load = serviceLoads.get(endpointRows[0].service)!;
+      result.set(key, this.deriveEndpointMetrics(endpointRows, lowLoadThresholdPct, grid, load));
     }
 
     return result;
@@ -223,12 +231,71 @@ export class MetricsExtractor {
     return Math.floor(spanSeconds / Math.max(1, slotDurationSeconds)) + 1;
   }
 
+  // ─── Service load (HPA) ────────────────────────────────────────────────────
+
+  /**
+   * Per-service load series for inverting HPA behaviour. HPA scales a service on its
+   * total load, so each slot sums the endpoints' RPS rather than looking at one endpoint.
+   */
+  private deriveServiceLoads(
+    rows: RawMetricRow[],
+    slotDurationSeconds: number,
+  ): Map<string, ServiceLoad> {
+    const byService = new Map<string, RawMetricRow[]>();
+    for (const row of rows) {
+      if (!byService.has(row.service)) byService.set(row.service, []);
+      byService.get(row.service)!.push(row);
+    }
+
+    const slotMs = Math.max(1, slotDurationSeconds) * 1000;
+    const result = new Map<string, ServiceLoad>();
+
+    for (const [service, serviceRows] of byService.entries()) {
+      const startMs = Math.min(...serviceRows.map(r => r.timestamp.getTime()));
+      const slots = new Map<number, RawMetricRow[]>();
+      for (const row of serviceRows) {
+        const idx = Math.floor((row.timestamp.getTime() - startMs) / slotMs);
+        if (!slots.has(idx)) slots.set(idx, []);
+        slots.get(idx)!.push(row);
+      }
+
+      const series = Array.from(slots.entries())
+        .sort(([a], [b]) => a - b)
+        .map(([, slotRows]) => {
+          const byEndpoint = new Map<string, number[]>();
+          for (const r of slotRows) {
+            if (!byEndpoint.has(r.endpoint)) byEndpoint.set(r.endpoint, []);
+            byEndpoint.get(r.endpoint)!.push(r.rps);
+          }
+          const rps = Array.from(byEndpoint.values()).reduce((sum, v) => sum + this.median(v), 0);
+          const replicas = Math.max(1, Math.round(this.median(slotRows.map(r => r.replicaCount))));
+          return { rps, replicas };
+        });
+
+      const scaleUps: ServiceScaleUp[] = [];
+      for (let i = 1; i < series.length; i++) {
+        if (series[i].replicas > series[i - 1].replicas) {
+          // Last sample the old replica count served — the load HPA was evaluating.
+          scaleUps.push({ rps: series[i - 1].rps, replicasBefore: series[i - 1].replicas });
+        }
+      }
+
+      result.set(service, {
+        scaleUps,
+        maxRpsPerReplica: Math.max(...series.map(s => s.rps / s.replicas)),
+      });
+    }
+
+    return result;
+  }
+
   // ─── Derivation ────────────────────────────────────────────────────────────
 
   private deriveEndpointMetrics(
     rows: RawMetricRow[],
     lowLoadThresholdPct: number,
     grid: SlotGrid,
+    serviceLoad: ServiceLoad,
   ): EndpointObservedMetrics {
     const sorted = [...rows].sort((a, b) => a.timestamp.getTime() - b.timestamp.getTime());
     const slotStats = this.aggregateBySlot(sorted, grid.slotDurationSeconds);
@@ -237,21 +304,18 @@ export class MetricsExtractor {
     const observedSpanSeconds =
       (sorted[sorted.length - 1].timestamp.getTime() - sorted[0].timestamp.getTime()) / 1000;
 
-    const peakSlot = slotStats.reduce((max, s) => s.rps > max.rps ? s : max, slotStats[0]);
-    const peakRps = peakSlot.rps;
-    const replicaCountAtPeak = peakSlot.replicaCount;
+    const peakRps = Math.max(...slotStats.map(s => s.rps));
 
     // Baseline and error-rate statistics summarise OBSERVED behaviour, so they must
     // ignore gap slots — whose p50/p95 are carried forward and whose errorRate is a
-    // synthetic 0. (Including synthetic zeros is what used to drag medianErrorRate to 0
-    // for every short CSV.)
+    // synthetic 0.
     const realSlots = slotStats.filter(s => !s.isGap);
     const lowLoadSlots = realSlots.filter(s => s.rps < peakRps * lowLoadThresholdPct);
     const baselineSlots = lowLoadSlots.length > 0 ? lowLoadSlots : realSlots;
 
-    const baselineP50Ms   = this.median(baselineSlots.map(s => s.p50Ms));
-    const baselineP95Ms   = this.median(baselineSlots.map(s => s.p95Ms));
-    const medianErrorRate = this.median(realSlots.map(s => s.errorRate));
+    const baselineP50Ms = this.median(baselineSlots.map(s => s.p50Ms));
+    const baselineP95Ms = this.median(baselineSlots.map(s => s.p95Ms));
+    const meanErrorRate = realSlots.reduce((sum, s) => sum + s.errorRate, 0) / realSlots.length;
 
     // Regression walks the FULL array: the index has to stay a linear time axis, and
     // gap slots carry forward p50 precisely so they don't punch holes in the trend.
@@ -268,10 +332,10 @@ export class MetricsExtractor {
       observedSpanSeconds,
       baselineP50Ms,
       baselineP95Ms,
-      baselineJitterMs: Math.max(0, baselineP95Ms - baselineP50Ms),
       peakRps,
-      replicaCountAtPeak,
-      medianErrorRate,
+      meanErrorRate,
+      serviceScaleUps: serviceLoad.scaleUps,
+      serviceMaxRpsPerReplica: serviceLoad.maxRpsPerReplica,
       driftSlopeMsPerSlot,
     };
   }

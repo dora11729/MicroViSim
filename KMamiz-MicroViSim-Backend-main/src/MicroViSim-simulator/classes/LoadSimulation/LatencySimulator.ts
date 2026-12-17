@@ -11,16 +11,13 @@ export default class LatencySimulator {
     private spikeActiveState = new Map<string, boolean>();
     private spikeRemainingSlots = new Map<string, number>();
 
-    // private preRequestCountMap = new Map<string, number>(); // 上一個 slot 的 request count，用於 Gradual Drift 計算
 
     /**
-     * 將 latencyMs (ms) 和 jitterMs (ms) 轉換成 LogNormal 參數: 對數均值 μ 與對數標準差 σ
+     * latencyMs is the median (p50) and latencyMs + jitterMs the p95, matching how the
+     * Converter derives them from measured percentiles. 1.645 is the standard normal's p95 z.
      */
-    private toLogNormalParams(mean: number, std: number): { mu: number; sigma: number } {
-        // 從實際的 mean/std 反推 LogNormal 的 mu/sigma
-        const sigma2 = Math.log(1 + (std / mean) ** 2);
-        const mu = Math.log(mean) - sigma2 / 2;
-        return { mu, sigma: Math.sqrt(sigma2) };
+    private toLogNormalParams(median: number, jitter: number): { mu: number; sigma: number } {
+        return { mu: Math.log(median), sigma: Math.log(1 + jitter / median) / 1.645 };
     }
 
     /**
@@ -33,12 +30,6 @@ export default class LatencySimulator {
         return next;
     }
 
-    /*
-    private getPrevRequestCount(uniqueEndpointName: string, newRequestCount: number): number {
-        const prevCount = this.preRequestCountMap.get(uniqueEndpointName) ?? 0;
-        this.preRequestCountMap.set(uniqueEndpointName, newRequestCount);
-        return prevCount;
-    }*/
 
     /**
      * 主入口：根據 delay 設定和當前 requestCount 計算這次請求的 latency
@@ -75,12 +66,12 @@ export default class LatencySimulator {
 
     private sampleLogNormal(
         endpointName: string,
-        mean: number,
-        std: number,
+        median: number,
+        jitter: number,
         isSmoothed: boolean = true
     ): number {
-        if (mean <= 0) return 0;
-        const { mu, sigma } = this.toLogNormalParams(mean, Math.max(std, 1));
+        if (median <= 0) return 0;
+        const { mu, sigma } = this.toLogNormalParams(median, Math.max(jitter, 0));
         // 取樣一個標準常態 epsilon，再套 AR(1)
         const rawEpsilon = (Math.sqrt(-2 * Math.log(this.random.next())) *
             Math.cos(2 * Math.PI * this.random.next()));
@@ -131,28 +122,6 @@ export default class LatencySimulator {
         }
         return this.sampleLogNormal(endpointName, latencyMs, jitterMs);
     }
-
-    /*
-    private computeGradualDrift(
-      endpointName: string,
-      delay: TSimulationEndpointDelay,
-      currentRequestCount: number,
-    ): number {
-      const { latencyMs, jitterMs, driftRate, maxLatencyMs } = delay;
-  
-      // 負載驅動：request 增量 × driftRate = 額外延遲
-      const prevRequestCount = this.getPrevRequestCount(endpointName, currentRequestCount);
-      const requestDelta = Math.max(0, currentRequestCount - prevRequestCount);
-      const driftedLatency = latencyMs + requestDelta * driftRate;
-  
-      // 套用上限
-      const cappedLatency = maxLatencyMs > 0
-        ? Math.min(driftedLatency, maxLatencyMs)
-        : driftedLatency;
-  
-      return this.sampleLogNormal(endpointName, cappedLatency, jitterMs);
-    }
-      */
 
     private driftAccumulator = new Map<string, number>();
 
@@ -210,11 +179,9 @@ export default class LatencySimulator {
     ): number {
         const { latencyMs, jitterMs } = delay;
 
-        // 使用率 ρ = 當前 request 數 / 服務容量
         const capacityPerHour = capacity * 3600;
-        const rho = Math.min(requestCount / capacityPerHour, 0.95); // 夾住避免無限大
+        const rho = Math.min(requestCount / capacityPerHour, 0.95);
 
-        // M/M/1 排隊理論：負載放大係數
         const loadFactor = 1 / (1 - rho);
 
         const driftedLatency = latencyMs * loadFactor;

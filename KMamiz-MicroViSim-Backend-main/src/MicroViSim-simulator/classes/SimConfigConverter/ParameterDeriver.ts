@@ -11,10 +11,10 @@
  *   - Direct YAML patch when fine-tuning is skipped
  *
  * Derivation logic per parameter:
- *   latencyMs          ← baselineP50Ms  (median p50 during low-load, non-gap slots)
- *   jitterMs           ← baselineJitterMs (baselineP95 - baselineP50)
- *   errorRate          ← medianErrorRate
- *   capacityPerReplica ← peakRps / replicaCountAtPeak  (corrected for fan-out)
+ *   latencyMs          ← baselineP50Ms (median p50 during low-load, non-gap slots)
+ *   jitterMs           ← baselineP95Ms − baselineP50Ms
+ *   errorRate          ← meanErrorRate, floored to 2 decimals of a percent
+ *   capacityPerReplica ← inverted from the real HPA's scale-ups (see deriveCapacityPerReplica)
  *   driftRatePerSlot   ← driftSlopeMsPerSlot            (ms per CALIBRATION slot)
  *   driftMode          ← inferred from drift pattern (monotonic vs sawtooth)
  *
@@ -35,15 +35,27 @@ import {
 import { MetricsExtractor } from "./MetricsExtractor";
 
 export class ParameterDeriver {
-  private readonly fanOutFactors: Record<string, number>;
+  // Assumed estimate, not derived from data: a never-scaled service's capacity is only
+  // bounded from below. Revisit once more measurements are available.
+  private static readonly NO_SCALE_HEADROOM = 1.2;
+
   private readonly driftThreshold: number;
   private readonly lowLoadThresholdPct: number;
+  private readonly hpaTargetUtilization: number;
+  private readonly hpaTolerance: number;
 
   constructor(options: ParameterDeriverOptions = {}) {
-    this.fanOutFactors      = options.fanOutFactors ?? {};
     this.driftThreshold     = options.driftDetectionThresholdMs ?? 2.0;
     this.lowLoadThresholdPct = options.lowLoadThresholdPct ?? 0.5;
-  }
+    this.hpaTargetUtilization = options.hpaTargetUtilization ?? 0.7;
+    this.hpaTolerance         = options.hpaTolerance ?? 0.1;
+
+    if (!(this.hpaTargetUtilization > 0 && this.hpaTargetUtilization <= 1)) {
+      throw new Error(`hpaTargetUtilization must be in (0, 1], got ${this.hpaTargetUtilization}.`);
+    }
+    if (!(this.hpaTolerance >= 0)) {
+      throw new Error(`hpaTolerance must be >= 0, got ${this.hpaTolerance}.`);
+    }  }
 
   /**
    * Main entry point.
@@ -65,10 +77,9 @@ export class ParameterDeriver {
   // ─── Per-endpoint derivation ───────────────────────────────────────────────
 
   private deriveOne(m: EndpointObservedMetrics): DerivedEndpointParams {
-    const latencyMs  = this.deriveLatencyMs(m);
-    const jitterMs   = this.deriveJitterMs(m);
+    const { latencyMs, jitterMs } = this.deriveLatencyAndJitter(m);
     const errorRate  = this.deriveErrorRate(m);
-    const capacityPerReplica = this.deriveCapacityPerReplica(m);
+    const capacity   = this.deriveCapacityPerReplica(m);
 
     const {
       hasDrift,
@@ -83,69 +94,68 @@ export class ParameterDeriver {
       latencyMs,
       jitterMs,
       errorRate,
-      capacityPerReplica,
+      capacityPerReplica: capacity.value,
       hasDrift,
       driftRatePerSlot,
       driftMode,
-      diagnostics,
+      diagnostics: {
+        ...diagnostics,
+        capacitySource: capacity.source,
+        scaleUpCount: m.serviceScaleUps.length,
+      },
     };
   }
 
   // ─── Individual parameter derivations ─────────────────────────────────────
 
   /**
-   * latencyMs ← median p50 during low-load slots.
-   *
-   * Low-load slots isolate the service's inherent latency from queueing delay,
-   * which is already captured separately by the loadDriven delay type.
+   * latencyMs ← baseline p50, jitterMs ← baseline p95 − p50 (the paper's Table 8).
+   * Low-load slots keep queueing delay (loadDriven's job) out of the baseline.
    */
-  private deriveLatencyMs(m: EndpointObservedMetrics): number {
-    return Math.max(1, Math.round(m.baselineP50Ms));
+  private deriveLatencyAndJitter(m: EndpointObservedMetrics): { latencyMs: number; jitterMs: number } {
+    return {
+      latencyMs: Math.max(1, Math.round(m.baselineP50Ms)),
+      jitterMs: Math.max(0, Math.round(m.baselineP95Ms - m.baselineP50Ms)),
+    };
   }
 
   /**
-   * jitterMs ← baselineP95 - baselineP50 during low-load slots.
-   *
-   * This captures natural variance (GC pauses, I/O hiccups) without
-   * conflating it with load-driven latency amplification.
-   * Clamped to [0, latencyMs] to keep LogNormal params valid.
-   */
-  private deriveJitterMs(m: EndpointObservedMetrics): number {
-    const raw = Math.max(0, m.baselineJitterMs);
-    const latency = Math.max(1, m.baselineP50Ms);
-    // Cap jitter at latencyMs to keep sigma reasonable for LogNormal
-    return Math.round(Math.min(raw, latency * 0.8));
-  }
-
-  /**
-   * errorRate ← median error rate across non-gap slots (0–1).
-   *
-   * Median is used instead of mean to be robust against transient
-   * fault injection spikes that would inflate the mean.
+   * errorRate ← mean error rate across non-gap slots, floored so that the emitted
+   * errorRatePercentage has two decimals (0.012359 → 1.23%). Returned as a 0–1 fraction.
    */
   private deriveErrorRate(m: EndpointObservedMetrics): number {
-    // Round to 4 decimal places (e.g. 0.0023)
-    return Math.round(m.medianErrorRate * 10000) / 10000;
+    // Epsilon absorbs float error, e.g. 0.0123 * 10000 = 122.99999999999999.
+    return Math.floor(m.meanErrorRate * 10000 + 1e-9) / 10000;
   }
 
   /**
-   * capacityPerReplica ← (peakRps / fanOutFactor) / replicaCountAtPeak
+   * capacityPerReplica ← inverted from the real HPA.
    *
-   * Fan-out correction is critical: k6 counts all HTTP calls including
-   * internal service-to-service calls. Without correction, capacityPerReplica
-   * is inflated by the fan-out multiplier, causing simulated replica counts
-   * to be too low at peak load.
+   * HPA scales up once utilisation / target exceeds 1 + tolerance, where
+   * utilisation = RPS / (capacityPerReplica × replicas). So:
+   *   - each scale-up: capacity ≈ RPS_scale / (replicas_before × target × (1 + tolerance)),
+   *     averaged over all scale-ups;
+   *   - no scale-up: utilisation never exceeded the threshold, so
+   *     capacity ≥ max(RPS / replicas) / (target × (1 + tolerance)). That is only a lower
+   *     bound; the estimate is bound × NO_SCALE_HEADROOM.
    *
-   * Unit: requests/second per replica — duration-independent, so it needs no
-   * conversion when the emitted config is replayed at hourly resolution.
+   * Unit: requests/second per replica — duration-independent.
    */
-  private deriveCapacityPerReplica(m: EndpointObservedMetrics): number {
-    const fanOut = this.fanOutFactors[m.service] ?? 1;
-    const correctedPeakRps = m.peakRps / fanOut;
-    const replicas = Math.max(1, m.replicaCountAtPeak);
-    const raw = correctedPeakRps / replicas;
-    // Round to 2 decimal places; ensure at least 0.01
-    return Math.max(0.01, Math.round(raw * 100) / 100);
+  private deriveCapacityPerReplica(m: EndpointObservedMetrics): {
+    value: number;
+    source: "scale-up" | "no-scale-bound";
+  } {
+    const threshold = this.hpaTargetUtilization * (1 + this.hpaTolerance);
+
+    if (m.serviceScaleUps.length > 0) {
+      const estimates = m.serviceScaleUps.map(e => e.rps / (e.replicasBefore * threshold));
+      const mean = estimates.reduce((s, v) => s + v, 0) / estimates.length;
+      return { value: Math.max(0.01, Math.round(mean * 100) / 100), source: "scale-up" };
+    }
+
+    const estimate = m.serviceMaxRpsPerReplica / threshold * ParameterDeriver.NO_SCALE_HEADROOM;
+    // Round up so the estimate never falls below the bound.
+    return { value: Math.max(0.01, Math.ceil(estimate * 100 - 1e-9) / 100), source: "no-scale-bound" };
   }
 
   /**
@@ -170,9 +180,9 @@ export class ParameterDeriver {
    * "drift detected" for nothing.
    *
    * driftMode inference:
-   *   - RPS always > 0 (continuous traffic) → "request" (connection pool / thread
-   *     starvation is the more common root cause; time vs request is indistinguishable
-   *     from the data alone).
+   *   - No idle stretch with traffic on both sides → "request" (connection pool /
+   *     thread starvation is the more common root cause; time vs request is
+   *     indistinguishable from the data alone).
    *   - Zero-traffic gaps with p50 still rising across them → "time" (e.g. memory leak).
    *   - Zero-traffic gaps with p50 falling back → "request-with-recovery".
    */
@@ -180,7 +190,7 @@ export class ParameterDeriver {
     hasDrift: boolean;
     driftRatePerSlot: number;
     driftMode: "time" | "request" | "request-with-recovery";
-    diagnostics: DerivationDiagnostics;
+    diagnostics: Omit<DerivationDiagnostics, "capacitySource" | "scaleUpCount">;
   } {
     const slotsPerHour = slotsPerHourFor(m.slotDurationSeconds);
     const rpsValues = m.slotStats.filter(s => !s.isGap).map(s => s.rps);
@@ -191,8 +201,7 @@ export class ParameterDeriver {
       lowLoadThresholdPct: this.lowLoadThresholdPct,
     };
 
-    // Too few slots to fit a trend to. Suppress the pattern inference rather than
-    // reporting a slope fitted to two points as if it meant something.
+    // Too few slots to fit a trend to.
     if (m.slotStats.length < MetricsExtractor.MIN_SLOTS_FOR_STATS) {
       return {
         hasDrift: false,
@@ -201,7 +210,7 @@ export class ParameterDeriver {
         diagnostics: {
           ...baseDiagnostics,
           rawDriftSlopeMsPerHour: 0,
-          isDriftMonotonic: false,
+          isDriftPersistent: null,
           driftConfidence: "none",
           insufficientSlots: true,
         },
@@ -213,8 +222,7 @@ export class ParameterDeriver {
     const isPositiveDrift = slopeMsPerHour > this.driftThreshold;
 
     // Gap detection walks the FULL array: adjacency is the whole point.
-    const hasZeroRpsSlots = m.slotStats.some(s => s.rps < 0.01);
-    const isDriftMonotonic = this.checkDriftMonotonicity(m.slotStats);
+    const isDriftPersistent = this.checkDriftPersistence(m.slotStats);
 
     let driftConfidence: "none" | "weak" | "strong";
     if (!isPositiveDrift) {
@@ -230,14 +238,8 @@ export class ParameterDeriver {
     }
 
     let driftMode: "time" | "request" | "request-with-recovery" = "request";
-    if (isPositiveDrift) {
-      if (!hasZeroRpsSlots) {
-        driftMode = "request";
-      } else if (isDriftMonotonic) {
-        driftMode = "time";
-      } else {
-        driftMode = "request-with-recovery";
-      }
+    if (isPositiveDrift && isDriftPersistent !== null) {
+      driftMode = isDriftPersistent ? "time" : "request-with-recovery";
     }
 
     // Calibration unit: ms per slot, applied once per slot by advanceDrift.
@@ -252,7 +254,7 @@ export class ParameterDeriver {
       diagnostics: {
         ...baseDiagnostics,
         rawDriftSlopeMsPerHour: slopeMsPerHour,
-        isDriftMonotonic,
+        isDriftPersistent,
         driftConfidence,
         insufficientSlots: false,
       },
@@ -262,48 +264,35 @@ export class ParameterDeriver {
   // ─── Drift pattern analysis ────────────────────────────────────────────────
 
   /**
-   * Checks whether p50 latency grows monotonically across zero-RPS gaps.
+   * True when p50 does not recover across most idle stretches, i.e. latency keeps
+   * growing without traffic (time-driven drift).
    *
-   * Strategy: find slots where RPS ≈ 0, then check if p50 before and after
-   * the gap shows a non-negative delta. If yes across most gaps → time-driven drift.
-   *
-   * Walks the full array (including isGap slots) because it reasons purely about
-   * temporal adjacency — that's exactly what carry-forward gap filling preserves.
+   * Consecutive zero-RPS slots form one stretch: gap slots carry the previous p50
+   * forward, so comparing inside a stretch would always look persistent. Each stretch
+   * compares the last busy slot before it with the first busy slot after it; stretches
+   * at either end of the window have no such pair and are skipped. null when no
+   * stretch is comparable, since the data cannot tell time from request drift.
    */
-  private checkDriftMonotonicity(slotStats: TimeSlotStats[]): boolean {
-    if (slotStats.length < 3) return false;
+  private checkDriftPersistence(slotStats: TimeSlotStats[]): boolean | null {
+    let persisting = 0;
+    let comparable = 0;
+    let lastBusyP50: number | null = null;
+    let inIdle = false;
 
-    const gaps: number[] = []; // indices of zero-RPS slots
-
-    for (let i = 0; i < slotStats.length; i++) {
-      if (slotStats[i].rps < 0.01) gaps.push(i);
-    }
-
-    if (gaps.length === 0) {
-      // No gaps: check if p50 is monotonically non-decreasing overall
-      let increases = 0;
-      for (let i = 1; i < slotStats.length; i++) {
-        if (slotStats[i].p50Ms >= slotStats[i - 1].p50Ms) increases++;
+    for (const s of slotStats) {
+      if (s.rps < 0.01) {
+        inIdle = true;
+        continue;
       }
-      return increases / (slotStats.length - 1) >= 0.7;
-    }
-
-    // With gaps: p50 after gap should be >= p50 before gap (no recovery)
-    let monotonicGaps = 0;
-    let comparableGaps = 0;
-    for (const gapIdx of gaps) {
-      const before = gapIdx > 0 ? slotStats[gapIdx - 1].p50Ms : null;
-      const after  = gapIdx < slotStats.length - 1
-        ? slotStats[gapIdx + 1].p50Ms
-        : null;
-
-      if (before !== null && after !== null) {
-        comparableGaps++;
-        if (after >= before * 0.95) monotonicGaps++; // 5% tolerance
+      if (inIdle && lastBusyP50 !== null) {
+        comparable++;
+        if (s.p50Ms >= lastBusyP50 * 0.95) persisting++; // 5% tolerance
       }
+      inIdle = false;
+      lastBusyP50 = s.p50Ms;
     }
 
-    return comparableGaps > 0 && monotonicGaps / comparableGaps >= 0.6;
+    return comparable > 0 ? persisting / comparable >= 0.6 : null;
   }
 
   // ─── Math helpers ──────────────────────────────────────────────────────────

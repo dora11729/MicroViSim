@@ -64,9 +64,10 @@ export default class ConverterHandler extends IRequestHandler {
 
       // Layer 2
       const deriverOptions: ParameterDeriverOptions = {
-        fanOutFactors: options.fanOutFactors ?? {},
         driftDetectionThresholdMs: options.driftDetectionThresholdMs ?? 2.0,
         lowLoadThresholdPct,
+        hpaTargetUtilization: options.hpaTargetUtilization ?? 0.7,
+        hpaTolerance: options.hpaTolerance ?? 0.1,
       };
       const derived = new ParameterDeriver(deriverOptions).derive(metrics);
 
@@ -75,7 +76,7 @@ export default class ConverterHandler extends IRequestHandler {
         searchRangePct: options.searchRangePct ?? 0.3,
         searchSteps: options.searchSteps ?? 7,
         mapeWeights: options.mapeWeights,
-        spikeRatioThreshold: options.spikeRatioThreshold ?? 3.0,
+        spikeRatioThreshold: options.spikeRatioThreshold ?? 2.0,
         loadCorrelationThreshold: options.loadCorrelationThreshold ?? 0.6,
         mapeSamplesPerCandidate: options.mapeSamplesPerCandidate ?? 3,
       };
@@ -169,9 +170,11 @@ interface ConverterRunOptions {
   slotDurationSeconds?: number;
 
   // ParameterDeriver options
-  fanOutFactors?: Record<string, number>;
   driftDetectionThresholdMs?: number;
   lowLoadThresholdPct?: number;
+  /** The real system's HPA target and tolerance, used to invert its scale-ups. */
+  hpaTargetUtilization?: number;
+  hpaTolerance?: number;
 
   // ConverterService options
   searchRangePct?: number;

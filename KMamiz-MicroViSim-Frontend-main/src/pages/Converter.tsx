@@ -92,23 +92,25 @@ const DEFAULT_OPTIONS: Required<
     | "slotDurationSeconds"
     | "driftDetectionThresholdMs"
     | "lowLoadThresholdPct"
+    | "hpaTargetUtilization"
+    | "hpaTolerance"
     | "searchRangePct"
     | "searchSteps"
     | "spikeRatioThreshold"
     | "loadCorrelationThreshold"
   >
 > & {
-  fanOutFactors: string;
   mapeWeights: { latency: string; errorRate: string; rps: string };
 } = {
   // 0 = derive the bucket size from the CSV's own sampling interval (the normal case).
   slotDurationSeconds: 0,
-  fanOutFactors: "{}",
   driftDetectionThresholdMs: 2.0,
   lowLoadThresholdPct: 0.5,
+  hpaTargetUtilization: 0.7,
+  hpaTolerance: 0.1,
   searchRangePct: 0.3,
   searchSteps: 7,
-  spikeRatioThreshold: 3.0,
+  spikeRatioThreshold: 2.0,
   loadCorrelationThreshold: 0.6,
   mapeWeights: { latency: "0.5", errorRate: "0.3", rps: "0.2" },
 };
@@ -164,9 +166,10 @@ function buildRunOptions(form: typeof DEFAULT_OPTIONS): ConverterRunOptions {
   return {
     // Omit entirely when 0 so the backend derives it from the data.
     ...(form.slotDurationSeconds > 0 ? { slotDurationSeconds: form.slotDurationSeconds } : {}),
-    fanOutFactors: parseJsonField(form.fanOutFactors, "fanOutFactors") as Record<string, number>,
     driftDetectionThresholdMs: form.driftDetectionThresholdMs,
     lowLoadThresholdPct: form.lowLoadThresholdPct,
+    hpaTargetUtilization: form.hpaTargetUtilization,
+    hpaTolerance: form.hpaTolerance,
     searchRangePct: form.searchRangePct,
     searchSteps: form.searchSteps,
     spikeRatioThreshold: form.spikeRatioThreshold,
@@ -259,9 +262,7 @@ export default function Converter() {
 
   const validateJsonFields = (): boolean => {
     const errors: Record<string, string> = {};
-    const fields: Array<[string, string]> = [
-      ["fanOutFactors", options.fanOutFactors],
-    ];
+    const fields: Array<[string, string]> = [];
     if (isK6) {
       fields.push(["nameMap", nameMap], ["replicaCounts", replicaCounts]);
     }
@@ -573,17 +574,33 @@ export default function Converter() {
                         helperText="Fraction of peak RPS used for baseline hours"
                       />
                     </Grid>
-                    <Grid item xs={12}>
+                    <Grid item xs={12} sm={6}>
                       <TextField
-                        label="fanOutFactors (JSON)"
+                        label="hpaTargetUtilization"
                         size="small"
                         fullWidth
-                        multiline
-                        rows={2}
-                        value={options.fanOutFactors}
-                        onChange={(e) => updateOption("fanOutFactors", e.target.value)}
-                        error={!!jsonErrors.fanOutFactors}
-                        helperText={jsonErrors.fanOutFactors || `e.g. {"post-service": 3}`}
+                        type="number"
+                        inputProps={{ step: 0.05, min: 0.05, max: 1 }}
+                        value={options.hpaTargetUtilization}
+                        onChange={(e) =>
+                          updateOption("hpaTargetUtilization", parseFloat(e.target.value) || 0.7)
+                        }
+                        helperText="Real system's HPA target, for inverting capacityPerReplica"
+                      />
+                    </Grid>
+                    <Grid item xs={12} sm={6}>
+                      <TextField
+                        label="hpaTolerance"
+                        size="small"
+                        fullWidth
+                        type="number"
+                        inputProps={{ step: 0.05, min: 0 }}
+                        value={options.hpaTolerance}
+                        onChange={(e) => {
+                          const v = parseFloat(e.target.value);
+                          updateOption("hpaTolerance", Number.isNaN(v) ? 0.1 : v);
+                        }}
+                        helperText="Kubernetes default 0.1 (controller-wide, not in the HPA manifest)"
                       />
                     </Grid>
                   </Grid>
@@ -631,7 +648,7 @@ export default function Converter() {
                         inputProps={{ step: 0.1 }}
                         value={options.spikeRatioThreshold}
                         onChange={(e) =>
-                          updateOption("spikeRatioThreshold", parseFloat(e.target.value) || 3)
+                          updateOption("spikeRatioThreshold", parseFloat(e.target.value) || 2)
                         }
                       />
                     </Grid>

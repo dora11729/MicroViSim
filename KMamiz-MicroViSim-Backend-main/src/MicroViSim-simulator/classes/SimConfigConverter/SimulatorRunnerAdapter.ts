@@ -182,11 +182,11 @@ export class SimulatorRunnerAdapter implements ISimulatorRunner {
                 continue;
             }
 
-            // p50 ← status=200 的 mean latency（Welford mean，最接近 p50 的可用指標）。
+            // p50 ← status=200 的 median，由 Welford mean/cv 依 LogNormal 換算（mean 會比 p50 高 e^(σ²/2)）。
             // 若該 slot 所有請求都失敗，latencyStatsByStatus 不會有 "200" 桶 → 0，
             // ConverterService 的 mask 會把這種 slot 排除，而不是拿 0 去比。
             const latencyStats = epStats.latencyStatsByStatus?.get("200");
-            p50BySlot.push(latencyStats?.mean ?? 0);
+            p50BySlot.push(latencyStats ? latencyStats.mean / Math.sqrt(1 + latencyStats.cv ** 2) : 0);
 
             errorRateBySlot.push(epStats.ownErrorCount / epStats.requestCount);
             simulatedRequestCountBySlot.push(epStats.requestCount);

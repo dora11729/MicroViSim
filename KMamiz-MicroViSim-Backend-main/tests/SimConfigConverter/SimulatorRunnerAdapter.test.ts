@@ -149,3 +149,22 @@ describe("SimulatorRunnerAdapter preserves the true utilisation ratio", () => {
     expect(replicas).toEqual([1, 2, 3, 4, 5, 6]);
   });
 });
+
+describe("SimulatorRunnerAdapter p50BySlot", () => {
+  it("reports the median, not the mean", () => {
+    // p50 100, p95 400: the mean sits near 143, well outside the bounds below.
+    const { p50BySlot } = new SimulatorRunnerAdapter().runEndpoint({
+      service: "svc",
+      endpoint: "GET /a",
+      delays: [{ type: "jitter", latencyMs: 100, jitterMs: 300 }],
+      capacityPerReplica: 1000,
+      slotRps: Array(6).fill(10),
+      slotReplicaCount: Array(6).fill(1),
+      slotDurationSeconds: 60,
+      errorRate: 0,
+    });
+    const avg = p50BySlot.reduce((s, v) => s + v, 0) / p50BySlot.length;
+    expect(avg).toBeGreaterThan(90);
+    expect(avg).toBeLessThan(110);
+  });
+});

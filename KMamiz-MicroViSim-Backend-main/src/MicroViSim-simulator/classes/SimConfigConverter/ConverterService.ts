@@ -12,9 +12,10 @@
  * Delay type selection heuristics:
  *   stable      → low jitter (CV < 0.2), no drift, no load correlation
  *   jitter      → high jitter (CV ≥ 0.2), no drift, no load correlation
- *   spike       → p95/p50 ratio spikes intermittently above threshold
+ *   spike       → a slot's p95/p50 widens past threshold × the baseline's p95/p50
  *   gradualDrift → monotonically increasing p50 over time (drift detected)
  *   loadDriven  → strong positive correlation between RPS and p50 latency
+ *   (loadDriven and gradualDrift both firing → partial correlation keeps the supported one(s))
  *
  * Multiple types can be combined (e.g. loadDriven + gradualDrift + spike), but only
  * ONE type ever carries the full resting latencyMs ("the baseline"). LatencySimulator
@@ -74,10 +75,9 @@ export interface SimulatorRunParams {
     capacityPerReplica: number;
     slotRps: number[];             // observed RPS per slot (drives load)
     /**
-     * Per-slot replica count (same indexing as slotRps), not a single constant —
-     * a service that autoscales has a different replica count at its peak slot than at
-     * slot 0, and Layer 2's capacityPerReplica is derived from replicaCountAtPeak
-     * specifically, so the peak slot must be simulated with its own real replica count.
+     * Per-slot replica count (same indexing as slotRps), not a single constant — a
+     * service that autoscales runs different replica counts over time, and each slot's
+     * utilisation must use the replica count that actually served it.
      */
     slotReplicaCount: number[];
     /** Wall-clock length of one slot; needed to keep loadDriven's utilisation honest. */
@@ -112,7 +112,7 @@ export interface ConverterServiceOptions {
     /** MAPE weights. Must sum to 1. Default: latency 0.5, errorRate 0.3, rps 0.2 */
     mapeWeights?: { latency: number; errorRate: number; rps: number };
 
-    /** p95/p50 ratio threshold above which spike type is considered. Default: 3.0 */
+    /** Slot p95/p50 over baseline p95/p50 at which a slot counts as spiking. Default: 2.0 */
     spikeRatioThreshold?: number;
 
     /** Pearson r threshold for load-driven correlation. Default: 0.6 */
@@ -145,7 +145,7 @@ export class ConverterService {
         this.searchRangePct = options.searchRangePct ?? 0.3;
         this.searchSteps = options.searchSteps ?? 7;
         this.weights = options.mapeWeights ?? { latency: 0.5, errorRate: 0.3, rps: 0.2 };
-        this.spikeRatioThreshold = options.spikeRatioThreshold ?? 3.0;
+        this.spikeRatioThreshold = options.spikeRatioThreshold ?? 2.0;
         this.loadCorrelationThreshold = options.loadCorrelationThreshold ?? 0.6;
         this.mapeSamplesPerCandidate = options.mapeSamplesPerCandidate ?? 3;
 
@@ -175,10 +175,17 @@ export class ConverterService {
 
     private convertOne(
         observed: EndpointObservedMetrics,
-        derived: DerivedEndpointParams,
+        derivedIn: DerivedEndpointParams,
     ): ConvertedEndpointConfig {
         // Step 1: select delay types from observed pattern
-        const { selectedTypes, selectionReasons } = this.selectDelayTypes(observed, derived);
+        const selection = this.selectDelayTypes(observed, derivedIn);
+        const { selectedTypes, selectionReasons } = selection;
+        // Load-vs-drift resolution may drop drift or re-estimate its rate without RPS.
+        const derived: DerivedEndpointParams = {
+            ...derivedIn,
+            hasDrift: selectedTypes.includes("gradualDrift"),
+            driftRatePerSlot: selection.driftRatePerSlot ?? derivedIn.driftRatePerSlot,
+        };
 
         // Step 2: build initial delay array from derived params (per-slot units)
         const initialDelays = this.buildDelays(selectedTypes, derived, observed);
@@ -223,7 +230,11 @@ export class ConverterService {
     private selectDelayTypes(
         observed: EndpointObservedMetrics,
         derived: DerivedEndpointParams,
-    ): { selectedTypes: DelayType[]; selectionReasons: Partial<Record<DelayType, string>> } {
+    ): {
+        selectedTypes: DelayType[];
+        selectionReasons: Partial<Record<DelayType, string>>;
+        driftRatePerSlot?: number;
+    } {
         const types: DelayType[] = [];
         const reasons: Partial<Record<DelayType, string>> = {};
 
@@ -248,28 +259,52 @@ export class ConverterService {
         const rpsValues = realSlots.map(s => s.rps);
         const p50Values = realSlots.map(s => s.p50Ms);
 
-        // 1. loadDriven: Pearson correlation between RPS and p50
+        // 1. loadDriven and gradualDrift candidates; when both fire, partial correlation
+        // decides which one the data actually supports.
         const loadCorr = this.pearsonCorrelation(rpsValues, p50Values);
-        if (loadCorr >= this.loadCorrelationThreshold) {
-            types.push("loadDriven");
-            reasons["loadDriven"] = `RPS↔p50 Pearson r=${loadCorr.toFixed(2)} ≥ ${this.loadCorrelationThreshold}`;
+        let keepLoad = loadCorr >= this.loadCorrelationThreshold;
+        let keepDrift = derived.hasDrift;
+        let loadReason = `RPS↔p50 Pearson r=${loadCorr.toFixed(2)} ≥ ${this.loadCorrelationThreshold}`;
+        let driftReason =
+            `drift slope=${derived.diagnostics.rawDriftSlopeMsPerHour.toFixed(1)} ms/hr ` +
+            `(confidence: ${derived.diagnostics.driftConfidence}, mode: ${derived.driftMode})`;
+        let driftRatePerSlot: number | undefined;
+
+        if (keepLoad && keepDrift) {
+            // Time axis is the slot's position in the full series, so gaps keep their spacing.
+            const timeValues = observed.slotStats.flatMap((s, i) => (s.isGap ? [] : [i]));
+            const r = this.resolveLoadVsDrift(p50Values, rpsValues, timeValues);
+            keepLoad = r.keepLoad;
+            keepDrift = r.keepDrift;
+            loadReason += `; ${r.loadNote}`;
+            driftReason += `; ${r.driftNote}`;
+            if (keepLoad && keepDrift) {
+                driftRatePerSlot = r.driftRatePerSlot;
+                driftReason += `; driftRate ${derived.driftRatePerSlot} → ${r.driftRatePerSlot} ms/slot with RPS removed`;
+            } else if (keepLoad) {
+                loadReason += `; gradualDrift dropped (${r.driftNote})`;
+            } else {
+                driftReason += `; loadDriven dropped (${r.loadNote})`;
+            }
         }
 
-        // 2. spike: any slot has p95/p50 ratio above threshold
-        const spikeRatios = realSlots.filter(s => s.p50Ms > 0).map(s => s.p95Ms / s.p50Ms);
-        // Math.max(...[]) is -Infinity, which would silently never trip the threshold.
-        const maxSpikeRatio = spikeRatios.length > 0 ? Math.max(...spikeRatios) : 0;
+        if (keepLoad) {
+            types.push("loadDriven");
+            reasons["loadDriven"] = loadReason;
+        }
+
+        // 2. spike: any slot's tail widens past threshold × the baseline's
+        const maxSpikeRatio = Math.max(0, ...this.tailWideningBySlot(observed));
         if (maxSpikeRatio >= this.spikeRatioThreshold) {
             types.push("spike");
-            reasons["spike"] = `max p95/p50 ratio=${maxSpikeRatio.toFixed(1)} ≥ ${this.spikeRatioThreshold}`;
+            reasons["spike"] =
+                `max slot p95/p50 ÷ baseline p95/p50=${maxSpikeRatio.toFixed(1)} ≥ ${this.spikeRatioThreshold}`;
         }
 
         // 3. gradualDrift: Layer 2 drift detection (thresholded on the ms/hour slope)
-        if (derived.hasDrift) {
+        if (keepDrift) {
             types.push("gradualDrift");
-            reasons["gradualDrift"] =
-                `drift slope=${derived.diagnostics.rawDriftSlopeMsPerHour.toFixed(1)} ms/hr ` +
-                `(confidence: ${derived.diagnostics.driftConfidence}, mode: ${derived.driftMode})`;
+            reasons["gradualDrift"] = driftReason;
         }
 
         // 4. baseline noise: loadDriven and gradualDrift already sample their own LogNormal
@@ -295,7 +330,84 @@ export class ConverterService {
             reasons["jitter"] = "fallback: no specific pattern detected";
         }
 
-        return { selectedTypes: types, selectionReasons: reasons };
+        return { selectedTypes: types, selectionReasons: reasons, driftRatePerSlot };
+    }
+
+    /**
+     * When p50 tracks both RPS and time, RPS usually rises with time too, so raw Pearson
+     * cannot tell load from drift. Partial correlation removes the other factor's linear
+     * effect first (correlating the residuals), and each side is kept only if its partial r
+     * is positive and significant (t ≥ 2, ≈95%). The t test already shrinks as RPS and time
+     * become collinear, so no separate collinearity cut-off is needed; only exact
+     * collinearity is guarded, to avoid dividing by zero. When neither side is significant
+     * the data cannot separate them, and loadDriven is kept as the likelier cause in a load
+     * test.
+     *
+     * driftRatePerSlot is the time slope with RPS removed (Frisch–Waugh), so load-induced
+     * rise is not counted again as drift.
+     */
+    private resolveLoadVsDrift(p50: number[], rps: number[], time: number[]): {
+        keepLoad: boolean;
+        keepDrift: boolean;
+        loadNote: string;
+        driftNote: string;
+        driftRatePerSlot: number;
+    } {
+        const n = p50.length;
+        const rpsTimeCorr = this.pearsonCorrelation(rps, time);
+        if (n <= 3 || 1 - rpsTimeCorr ** 2 < 1e-9) {
+            const note = `RPS and time move together (r=${rpsTimeCorr.toFixed(2)}, n=${n}), so load and drift cannot be separated`;
+            return { keepLoad: true, keepDrift: false, loadNote: note, driftNote: "not separable from load", driftRatePerSlot: 0 };
+        }
+
+        const p50WithoutRps = this.residualsAfter(p50, rps);
+        const timeWithoutRps = this.residualsAfter(time, rps);
+        const partialLoad = this.pearsonCorrelation(this.residualsAfter(p50, time), this.residualsAfter(rps, time));
+        const partialDrift = this.pearsonCorrelation(p50WithoutRps, timeWithoutRps);
+        const tLoad = this.correlationT(partialLoad, n - 3);
+        const tDrift = this.correlationT(partialDrift, n - 3);
+        const loadSignificant = partialLoad > 0 && tLoad >= 2;
+        const driftSignificant = partialDrift > 0 && tDrift >= 2;
+
+        const loadNote = `controlling for time, partial r=${partialLoad.toFixed(2)} (t=${tLoad.toFixed(1)} ${loadSignificant ? "≥" : "<"} 2)`;
+        const driftNote = `controlling for RPS, partial r=${partialDrift.toFixed(2)} (t=${tDrift.toFixed(1)} ${driftSignificant ? "≥" : "<"} 2)`;
+        if (!loadSignificant && !driftSignificant) {
+            return {
+                keepLoad: true, keepDrift: false,
+                loadNote: `${loadNote}; neither side is significant, kept loadDriven`,
+                driftNote, driftRatePerSlot: 0,
+            };
+        }
+        return {
+            keepLoad: loadSignificant,
+            keepDrift: driftSignificant,
+            loadNote, driftNote,
+            driftRatePerSlot: Math.max(0, Math.round(this.slopeThroughOrigin(timeWithoutRps, p50WithoutRps) * 10000) / 10000),
+        };
+    }
+
+    /** y minus its least-squares line on x: what x cannot explain. */
+    private residualsAfter(y: number[], x: number[]): number[] {
+        const meanX = x.reduce((s, v) => s + v, 0) / x.length;
+        const meanY = y.reduce((s, v) => s + v, 0) / y.length;
+        let sxy = 0, sxx = 0;
+        for (let i = 0; i < x.length; i++) {
+            sxy += (x[i] - meanX) * (y[i] - meanY);
+            sxx += (x[i] - meanX) ** 2;
+        }
+        const slope = sxx === 0 ? 0 : sxy / sxx;
+        return y.map((v, i) => v - meanY - slope * (x[i] - meanX));
+    }
+
+    /** Residuals are already centred, so the slope needs no intercept. */
+    private slopeThroughOrigin(x: number[], y: number[]): number {
+        const sxx = x.reduce((s, v) => s + v * v, 0);
+        return sxx === 0 ? 0 : x.reduce((s, v, i) => s + v * y[i], 0) / sxx;
+    }
+
+    /** Significance of a correlation: t = r·√df / √(1 − r²). */
+    private correlationT(r: number, df: number): number {
+        return 1 - r ** 2 <= 0 ? Math.sign(r) * Infinity : r * Math.sqrt(df) / Math.sqrt(1 - r ** 2);
     }
 
     // ─── Delay array builder ───────────────────────────────────────────────────
@@ -368,7 +480,7 @@ export class ConverterService {
                     // to the running total as its base; when inactive it contributes 0, and
                     // when active it adds (runningTotal × spikeMagnitude) on top.
                     const { spikeMagnitude, spikeProbability, spikeDuration } =
-                        this.deriveSpikeParams(observed, latencyMs);
+                        this.deriveSpikeParams(observed);
                     delays.push({
                         type: "spike",
                         latencyMs: 0,
@@ -386,10 +498,10 @@ export class ConverterService {
     }
 
     /**
-     * spikeMagnitude / duty cycle / duration ← observed p95/p50 spike slots.
+     * spikeMagnitude / duty cycle / duration ← slots whose tail widening crosses the threshold.
      *
-     * magnitude:  median(p95Ms / baselineLatencyMs) across spiking slots — how many times
-     *             the resting latency the surge actually reaches.
+     * magnitude:  median(tail widening) − 1 across spiking slots. The overlay ADDS
+     *             runningTotal × magnitude, so a surge to r× the resting latency needs r − 1.
      * duration:   median run-length (in SLOTS) of consecutive spiking slots.
      * probability: derived FROM the duty cycle, not equal to it — see spikeProbabilityFor.
      *
@@ -397,24 +509,19 @@ export class ConverterService {
      */
     private deriveSpikeParams(
         observed: EndpointObservedMetrics,
-        baselineLatencyMs: number,
     ): { spikeMagnitude: number; spikeProbability: number; spikeDuration: number } {
-        const stats = observed.slotStats;
-        // A gap slot carries forward the previous slot's p95/p50, so its ratio would
-        // spuriously extend a spike run. No traffic happened there — treat as not spiking.
-        const isSpiking = stats.map(s =>
-            !s.isGap && s.p50Ms > 0 && s.p95Ms / s.p50Ms >= this.spikeRatioThreshold);
+        const widening = this.tailWideningBySlot(observed);
+        const isSpiking = widening.map(w => w >= this.spikeRatioThreshold);
         const spikingCount = isSpiking.filter(Boolean).length;
-        const realSlotCount = stats.filter(s => !s.isGap).length;
+        const realSlotCount = observed.slotStats.filter(s => !s.isGap).length;
 
-        if (spikingCount === 0 || realSlotCount === 0 || baselineLatencyMs <= 0) {
-            return { spikeMagnitude: 3.0, spikeProbability: 0.05, spikeDuration: 2 };
+        if (spikingCount === 0 || realSlotCount === 0) {
+            return { spikeMagnitude: 2.0, spikeProbability: 0.05, spikeDuration: 2 };
         }
 
-        const magnitudes = stats
-            .filter((_, i) => isSpiking[i])
-            .map(s => s.p95Ms / baselineLatencyMs);
-        const spikeMagnitude = Math.max(1.5, Math.round(this.median(magnitudes) * 10) / 10);
+        const ratios = widening.filter((_, i) => isSpiking[i]);
+        // Schema floor is 1, so the overlay cannot express a surge below 2×.
+        const spikeMagnitude = Math.max(1, Math.round((this.median(ratios) - 1) * 10) / 10);
 
         // Run-length scan walks the full array so adjacency is real time adjacency;
         // gaps read as non-spiking and therefore correctly break a run.
@@ -437,6 +544,19 @@ export class ConverterService {
             spikeProbability: this.spikeProbabilityFor(dutyCycle, spikeDuration),
             spikeDuration,
         };
+    }
+
+    /**
+     * Each slot's p95/p50 divided by the baseline's p95/p50. Queueing stretches p50 and p95
+     * together and a naturally long tail is already in the baseline, so only a sudden tail
+     * widening scores high. Gap slots carry forward old percentiles, so they score 0.
+     */
+    private tailWideningBySlot(observed: EndpointObservedMetrics): number[] {
+        const { baselineP50Ms, baselineP95Ms } = observed;
+        if (baselineP50Ms <= 0 || baselineP95Ms <= 0) return observed.slotStats.map(() => 0);
+        const baselineRatio = baselineP95Ms / baselineP50Ms;
+        return observed.slotStats.map(s =>
+            !s.isGap && s.p50Ms > 0 ? s.p95Ms / s.p50Ms / baselineRatio : 0);
     }
 
     /**
@@ -570,6 +690,14 @@ export class ConverterService {
                 `extrapolated to ${perHour.toFixed(1)} ms/hour it reaches ` +
                 `~${Math.round(perHour * 24)} ms after one simulated day. ` +
                 `Consider setting maxLatencyMs on this endpoint.`,
+            );
+        }
+
+        if (derived.diagnostics.capacitySource === "no-scale-bound") {
+            notes.push(
+                `service ${derived.service} never scaled up; capacityPerReplica is the lower bound ` +
+                `implied by HPA not triggering, times an assumed 1.2. ` +
+                `Only valid if the real service ran under an HPA.`,
             );
         }
 
