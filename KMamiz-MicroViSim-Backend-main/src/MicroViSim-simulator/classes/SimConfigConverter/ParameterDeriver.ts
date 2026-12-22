@@ -11,7 +11,7 @@
  *   - Direct YAML patch when fine-tuning is skipped
  *
  * Derivation logic per parameter:
- *   latencyMs          ← baselineP50Ms (median p50 during low-load, non-gap slots)
+ *   latencyMs          ← baselineP50Ms (median p50; low-load slots only when latency rises with load)
  *   jitterMs           ← baselineP95Ms − baselineP50Ms
  *   errorRate          ← meanErrorRate, floored to 2 decimals of a percent
  *   capacityPerReplica ← inverted from the real HPA's scale-ups (see deriveCapacityPerReplica)
@@ -110,7 +110,6 @@ export class ParameterDeriver {
 
   /**
    * latencyMs ← baseline p50, jitterMs ← baseline p95 − p50 (the paper's Table 8).
-   * Low-load slots keep queueing delay (loadDriven's job) out of the baseline.
    * Two decimals, not whole ms: sub-millisecond services (sidecar-measured p50 ≈ 0.25ms)
    * would otherwise be lifted to 1ms and lose their jitter entirely.
    */

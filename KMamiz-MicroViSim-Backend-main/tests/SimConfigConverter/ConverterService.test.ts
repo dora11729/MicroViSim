@@ -164,8 +164,8 @@ describe("emitted spike units", () => {
       samples.push({
         offsetSeconds: i * 60,
         rps: 10,
-        p50Ms: 100,
-        p95Ms: spiking ? 500 : 130,
+        p50Ms: spiking ? 400 : 100,
+        p95Ms: spiking ? 520 : 130,
         errorRate: 0,
       });
     }
@@ -386,23 +386,38 @@ describe("ConverterService MAPE masking", () => {
 });
 
 describe("ConverterService spike", () => {
-  it("measures magnitude against the baseline tail", () => {
-    expect(spikeOf({ 3: { p95Ms: 600 }, 4: { p95Ms: 600 } })?.spikeMagnitude).toBe(3); // (6 / 1.5) − 1
-    expect(spikeOf({ 3: { p95Ms: 450 }, 4: { p95Ms: 450 } })?.spikeMagnitude).toBe(2);
-    expect(spikeOf({ 3: { p95Ms: 300 }, 4: { p95Ms: 300 } })?.spikeMagnitude).toBe(1);
+  it("measures magnitude against the usual p50", () => {
+    expect(spikeOf({ 3: { p50Ms: 400 }, 4: { p50Ms: 400 } })?.spikeMagnitude).toBe(3); // 400 / 100 − 1
+    expect(spikeOf({ 3: { p50Ms: 200 }, 4: { p50Ms: 200 } })?.spikeMagnitude).toBe(1);
   });
 
-  it("ignores a tail widening below 2× the baseline", () => {
-    expect(spikeOf({ 3: { p95Ms: 290 } })).toBeUndefined();
+  it("ignores a p50 surge below 2×", () => {
+    expect(spikeOf({ 3: { p50Ms: 190 } })).toBeUndefined();
   });
 
-  it("ignores a long tail the baseline already has", () => {
-    expect(spikeOf(Object.fromEntries([...Array(8).keys()].map(i => [i, { p95Ms: 400 }])))).toBeUndefined();
+  it("ignores a tail that widens while p50 holds", () => {
+    expect(spikeOf({ 3: { p95Ms: 10000 } })).toBeUndefined();
   });
 
-  it("ignores load that stretches p50 and p95 together", () => {
-    const load: Slot = { rps: 80, p50Ms: 400, p95Ms: 600 };
-    expect(spikeOf({ 5: load, 6: load, 7: load })).toBeUndefined();
+  it("finds a spike lasting almost half the test", () => {
+    const slow: Slot = { p50Ms: 300 };
+    expect(spikeOf({ 3: slow, 4: slow, 5: slow })?.spikeMagnitude).toBe(2);
+  });
+
+  it("ignores slow warm-up at low load", () => {
+    const idle: Slot = { rps: 2, p50Ms: 400 };
+    expect(spikeOf({ 0: idle, 1: idle })).toBeUndefined();
+  });
+
+  it("ignores latency explained by a load step", () => {
+    const busy: Slot = { rps: 40, p50Ms: 300, p95Ms: 450 };
+    expect(spikeOf({ 5: busy, 6: busy, 7: busy })).toBeUndefined();
+  });
+
+  it("finds a spike on top of load-driven latency", () => {
+    const busy: Slot = { rps: 40, p50Ms: 300, p95Ms: 450 };
+    const spike = spikeOf({ 3: busy, 4: busy, 5: { rps: 40, p50Ms: 600 }, 6: busy, 7: busy });
+    expect(spike?.spikeMagnitude).toBe(1);
   });
 });
 

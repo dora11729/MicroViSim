@@ -65,7 +65,7 @@ describe("MetricsExtractor slot bucketing", () => {
     expect(m.meanErrorRate).toBeCloseTo(0.02, 6);
   });
 
-  it("computes the baseline from low-load, non-gap slots only", () => {
+  it("computes the baseline from low-load slots when latency rises with load", () => {
     // Low load (rps 2) at 50ms, high load (rps 40) at 500ms.
     const samples: SampleSpec[] = [];
     for (let i = 0; i < 10; i++) {
@@ -83,11 +83,24 @@ describe("MetricsExtractor slot bucketing", () => {
     expect(m.baselineP50Ms).toBe(50);
     expect(m.baselineP95Ms).toBe(70);
   });
+
+  it("computes the baseline from every slot when latency falls with load", () => {
+    // Slow warm-up at rps 2, then steady at rps 40.
+    const csv = buildEvenCsv(10, 60, i =>
+      i < 3 ? { rps: 2, p50Ms: 9, p95Ms: 25 } : { rps: 40, p50Ms: 6, p95Ms: 10 });
+    const m = new MetricsExtractor().extract(csv).get(KEY)!;
+    expect(m).toMatchObject({ baselineP50Ms: 6, baselineP95Ms: 10 });
+  });
+
+  it("keeps gap slots out of the baseline", () => {
+    const p50s = [6, 6, 9, 9, 9];
+    const csv = buildCsv(p50s.map((p50Ms, i) => ({ offsetSeconds: (i < 2 ? i : i + 6) * 60, p50Ms })));
+    expect(new MetricsExtractor().extract(csv).get(KEY)!.baselineP50Ms).toBe(9);
+  });
 });
 
 describe("MetricsExtractor slot grid selection", () => {
   it("uses the native 1-minute sampling interval for a 15-minute CSV", () => {
-    // 15 one-minute samples — the canonical k6 output shape.
     const csv = buildEvenCsv(15, 60);
     const metrics = new MetricsExtractor().extract(csv);
     const m = metrics.get(KEY)!;

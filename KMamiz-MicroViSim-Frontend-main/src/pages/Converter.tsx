@@ -50,7 +50,6 @@ import {
 import {
   ConverterResult,
   ConverterRunOptions,
-  K6ConverterConfig,
 } from "../entities/TConverter";
 
 const SwalHandler = withReactContent(Swal);
@@ -125,18 +124,6 @@ function DelayTypeChip({ type }: { type: string }) {
   );
 }
 
-function parseJsonField(raw: string, fieldName: string): Record<string, unknown> {
-  try {
-    const parsed = JSON.parse(raw);
-    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-      throw new Error(`${fieldName} must be a JSON object`);
-    }
-    return parsed as Record<string, unknown>;
-  } catch (e) {
-    throw new Error(e instanceof Error ? e.message : `Invalid ${fieldName} JSON`);
-  }
-}
-
 function buildRunOptions(form: typeof DEFAULT_OPTIONS): ConverterRunOptions {
   const weights = {
     latency: parseFloat(form.mapeWeights.latency),
@@ -155,64 +142,6 @@ function buildRunOptions(form: typeof DEFAULT_OPTIONS): ConverterRunOptions {
   };
 }
 
-type GeneratedNameMap = Record<string, { service: string; endpoint: string }>;
-
-/**
- * k6 stores the request URL in `name`; each distinct URL must still be a key in
- * nameMap.  The suggested endpoint intentionally removes volatile URL parts so
- * that users can review a stable route such as `/comments/:id`.
- */
-function buildSuggestedK6NameMap(csvText: string): GeneratedNameMap {
-  const lines = csvText
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter(Boolean);
-  if (lines.length < 2) throw new Error("k6 CSV must have a header and at least one data row.");
-
-  const delimiter = lines[0].includes("\t") ? "\t" : ",";
-  const header = lines[0].replace(/^\uFEFF/, "").split(delimiter).map((column) => column.trim().toLowerCase());
-  const nameIndex = header.indexOf("name");
-  const methodIndex = header.indexOf("method");
-  if (nameIndex < 0 || methodIndex < 0) {
-    throw new Error("This file does not contain the k6 name and method columns.");
-  }
-
-  const mapping: GeneratedNameMap = {};
-  for (const line of lines.slice(1)) {
-    // k6 URL/name fields do not contain delimiters. The converter itself uses
-    // the same simple format, and this also supports tab-delimited exports.
-    const columns = line.split(delimiter);
-    const name = columns[nameIndex]?.trim();
-    const method = columns[methodIndex]?.trim().toUpperCase();
-    if (!name || !method || mapping[name]) continue;
-
-    let path = name;
-    try {
-      path = new URL(name).pathname || "/";
-    } catch {
-      path = name.split("?")[0] || "/";
-    }
-    const normalizedPath = path
-      .split("/")
-      .map((segment) => {
-        const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(segment);
-        return isUuid || /^\d+$/.test(segment) ? ":id" : segment;
-      })
-      .join("/") || "/";
-    const firstSegment = normalizedPath.split("/").find(Boolean) || "unknown";
-
-    mapping[name] = {
-      service: `${firstSegment}-service`,
-      endpoint: normalizedPath,
-    };
-  }
-
-  if (Object.keys(mapping).length === 0) {
-    throw new Error("No request names were found in this k6 CSV.");
-  }
-  return mapping;
-}
-
 export default function Converter() {
   const classes = useStyles();
   const navigate = useNavigate();
@@ -220,16 +149,11 @@ export default function Converter() {
 
   const [activeStep, setActiveStep] = useState(0);
   const [file, setFile] = useState<File | null>(null);
-  const [isK6, setIsK6] = useState(false);
   const [options, setOptions] = useState(DEFAULT_OPTIONS);
-  const [nameMap, setNameMap] = useState("{}");
-  const [replicaCounts, setReplicaCounts] = useState("{}");
-  const [mappingHint, setMappingHint] = useState("");
-  const [jsonErrors, setJsonErrors] = useState<Record<string, string>>({});
+  const [weightsError, setWeightsError] = useState("");
   const [running, setRunning] = useState(false);
   const [errorMsg, setErrorMsg] = useState("");
   const [result, setResult] = useState<ConverterResult | null>(null);
-  const [standardCsv, setStandardCsv] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
   const [namespace, setNamespace] = useState("default");
   const [version, setVersion] = useState("v1");
@@ -237,54 +161,24 @@ export default function Converter() {
 
   const steps = ["Upload & Configure", "Run", "Results"];
 
-  const validateJsonFields = (): boolean => {
-    const errors: Record<string, string> = {};
-    const fields: Array<[string, string]> = [];
-    if (isK6) {
-      fields.push(["nameMap", nameMap], ["replicaCounts", replicaCounts]);
-    }
-
-    for (const [key, raw] of fields) {
-      try {
-        parseJsonField(raw, key);
-      } catch (e) {
-        errors[key] = e instanceof Error ? e.message : "Invalid JSON";
-      }
-    }
-
-    try {
-      buildRunOptions(options);
-    } catch (e) {
-      errors.mapeWeights = e instanceof Error ? e.message : "Invalid MAPE weights";
-    }
-
-    setJsonErrors(errors);
-    return Object.keys(errors).length === 0;
-  };
-
   const handleRun = async () => {
-    if (!file || !validateJsonFields()) return;
+    if (!file) return;
+
+    let runOptions: ConverterRunOptions;
+    try {
+      runOptions = buildRunOptions(options);
+      setWeightsError("");
+    } catch (e) {
+      setWeightsError(e instanceof Error ? e.message : "Invalid MAPE weights");
+      return;
+    }
 
     setRunning(true);
     setErrorMsg("");
     setActiveStep(1);
 
     try {
-      const runOptions = buildRunOptions(options);
-      const k6Config: K6ConverterConfig = {
-        nameMap: parseJsonField(nameMap, "nameMap") as K6ConverterConfig["nameMap"],
-        replicaCounts: parseJsonField(replicaCounts, "replicaCounts") as Record<string, number>,
-      };
-
-      const pipeline = await ConverterApiService.getInstance().runPipeline(
-        file,
-        isK6,
-        runOptions,
-        k6Config,
-      );
-
-      setResult(pipeline.result);
-      setStandardCsv(pipeline.standardCsv ?? null);
+      setResult(await ConverterApiService.getInstance().run(file, runOptions));
       setYamlCopied(false);
       setActiveStep(2);
     } catch (e) {
@@ -292,19 +186,6 @@ export default function Converter() {
       setActiveStep(0);
     } finally {
       setRunning(false);
-    }
-  };
-
-  const handleGenerateMapping = async () => {
-    if (!file) return;
-    try {
-      const generated = buildSuggestedK6NameMap(await file.text());
-      setNameMap(JSON.stringify(generated, null, 2));
-      setMappingHint(`Generated ${Object.keys(generated).length} mapping entries. Review service and endpoint names before running.`);
-      setErrorMsg("");
-    } catch (e) {
-      setMappingHint("");
-      setErrorMsg(e instanceof Error ? e.message : String(e));
     }
   };
 
@@ -335,11 +216,6 @@ export default function Converter() {
       "loadSimulation.yaml",
       "text/yaml",
     );
-  };
-
-  const handleDownloadStandardCsv = () => {
-    if (!standardCsv) return;
-    downloadTextFile(standardCsv, "converted-standard.csv", "text/csv");
   };
 
   const handleCopyYaml = async () => {
@@ -398,19 +274,14 @@ export default function Converter() {
     // The file input is already cleared after every selection, so selecting a
     // different file remains possible.
     setResult(null);
-    setStandardCsv(null);
     setErrorMsg("");
     setSearchQuery("");
     setYamlCopied(false);
   };
 
   const handleResetConfiguration = () => {
-    setIsK6(false);
     setOptions(DEFAULT_OPTIONS);
-    setNameMap("{}");
-    setReplicaCounts("{}");
-    setMappingHint("");
-    setJsonErrors({});
+    setWeightsError("");
     setNamespace("default");
     setVersion("v1");
   };
@@ -430,7 +301,7 @@ export default function Converter() {
             Auto Converter
           </Typography>
           <Typography variant="body2" color="text.secondary" gutterBottom>
-            Convert observability CSV (MicroViSim standard or k6 raw) into calibrated loadSimulation parameters.
+            Convert a MicroViSim standard CSV into calibrated loadSimulation parameters.
           </Typography>
           <Stepper activeStep={activeStep} alternativeLabel sx={{ mt: 2, mb: 1 }}>
             {steps.map((label) => (
@@ -472,10 +343,7 @@ export default function Converter() {
                   hidden
                   onChange={(e) => {
                     const f = e.target.files?.[0];
-                    if (f) {
-                      setFile(f);
-                      setMappingHint("");
-                    }
+                    if (f) setFile(f);
                     e.target.value = "";
                   }}
                 />
@@ -484,28 +352,11 @@ export default function Converter() {
                   {file ? file.name : "Click to select CSV file"}
                 </Typography>
                 <Typography variant="caption" color="text.secondary" display="block" mt={1}>
-                  Required columns (standard): timestamp, service, endpoint, rps, p50_ms, p95_ms, error_rate, replica_count
+                  Required columns: timestamp, service, endpoint, rps, p50_ms, p95_ms, error_rate, replica_count
                 </Typography>
               </Paper>
 
-              <Box sx={{ display: "flex", gap: 1, mb: 2 }}>
-                <Button
-                  size="small"
-                  variant={!isK6 ? "contained" : "outlined"}
-                  onClick={() => setIsK6(false)}
-                >
-                  MicroViSim standard CSV
-                </Button>
-                <Button
-                  size="small"
-                  variant={isK6 ? "contained" : "outlined"}
-                  onClick={() => setIsK6(true)}
-                >
-                  k6 raw CSV
-                </Button>
-              </Box>
-
-              <Accordion disableGutters defaultExpanded={isK6}>
+              <Accordion disableGutters>
                 <AccordionSummary expandIcon={<ExpandMoreIcon />}>
                   <Typography variant="body2" fontWeight={600}>
                     Derivation options (Layer 2)
@@ -592,65 +443,13 @@ export default function Converter() {
                             rps: e.target.value,
                           })
                         }
-                        error={!!jsonErrors.mapeWeights}
-                        helperText={jsonErrors.mapeWeights || "Must sum to 1.0"}
+                        error={!!weightsError}
+                        helperText={weightsError || "Must sum to 1.0"}
                       />
                     </Grid>
                   </Grid>
                 </AccordionDetails>
               </Accordion>
-
-              {isK6 && (
-                <Accordion disableGutters defaultExpanded sx={{ mt: 1 }}>
-                  <AccordionSummary expandIcon={<ExpandMoreIcon />}>
-                    <Typography variant="body2" fontWeight={600}>
-                      k6 mapping
-                    </Typography>
-                  </AccordionSummary>
-                  <AccordionDetails>
-                    <Button
-                      size="small"
-                      variant="outlined"
-                      disabled={!file}
-                      onClick={handleGenerateMapping}
-                      sx={{ mb: 1 }}
-                    >
-                      Generate mapping from CSV
-                    </Button>
-                    {mappingHint && (
-                      <Alert severity="info" sx={{ mb: 2 }}>
-                        {mappingHint}
-                      </Alert>
-                    )}
-                    <TextField
-                      label="nameMap (JSON)"
-                      size="small"
-                      fullWidth
-                      multiline
-                      rows={5}
-                      value={nameMap}
-                      onChange={(e) => setNameMap(e.target.value)}
-                      error={!!jsonErrors.nameMap}
-                      helperText={
-                        jsonErrors.nameMap ||
-                        "Generate from CSV, then edit the service / endpoint labels as needed. Keys must remain the exact k6 name values."
-                      }
-                      sx={{ mb: 2 }}
-                    />
-                    <TextField
-                      label="replicaCounts (JSON)"
-                      size="small"
-                      fullWidth
-                      multiline
-                      rows={2}
-                      value={replicaCounts}
-                      onChange={(e) => setReplicaCounts(e.target.value)}
-                      error={!!jsonErrors.replicaCounts}
-                      helperText={jsonErrors.replicaCounts || `e.g. {"auth-service": 2}`}
-                    />
-                  </AccordionDetails>
-                </Accordion>
-              )}
 
               <Box sx={{ display: "flex", gap: 1, mt: 2 }}>
                 <Button
@@ -896,15 +695,6 @@ export default function Converter() {
                 >
                   {yamlCopied ? "Copied" : "Copy YAML"}
                 </Button>
-                {standardCsv && (
-                  <Button
-                    variant="outlined"
-                    startIcon={<DownloadIcon />}
-                    onClick={handleDownloadStandardCsv}
-                  >
-                    Download standard CSV
-                  </Button>
-                )}
                 {Config.backendConfig.SimulatorMode && (
                   <Button
                     variant="contained"

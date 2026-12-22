@@ -7,10 +7,6 @@
  *     - Accepts a standard MicroViSim CSV + converter options
  *     - Returns ConverterResult (converted params + MAPE scores)
  *
- *   POST /converter/convert-k6
- *     - Accepts a raw k6 --out csv + nameMap config
- *     - Returns the converted standard CSV string
- *
  */
 
 import { Request, Response } from "express";
@@ -20,7 +16,6 @@ import { MetricsExtractor } from "./MetricsExtractor";
 import { ParameterDeriver } from "./ParameterDeriver";
 import { ConverterService, ConverterServiceOptions } from "./ConverterService";
 import { SimulatorRunnerAdapter } from "./SimulatorRunnerAdapter";
-import { K6CsvConverter, K6ServiceEndpointConfig } from "./K6CsvConverter";
 import { ParameterDeriverOptions } from "../../entities/TSimConfigConverter";
 
 // multer: store uploaded CSV in memory (same pattern as upload endpoint)
@@ -30,7 +25,6 @@ export default class ConverterHandler extends IRequestHandler {
   constructor() {
     super("converter");
     this.addRoute("post", "/run", this.handleRun.bind(this), [upload.single("csv")]);
-    this.addRoute("post", "/convert-k6", this.handleConvertK6.bind(this), [upload.single("csv")]);
   }
 
   // ── POST /converter/run ─────────────────────────────────────────────────
@@ -83,37 +77,6 @@ export default class ConverterHandler extends IRequestHandler {
           ])
         ),
       });
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      res.status(400).json({ error: message });
-    }
-  }
-
-  // ── POST /converter/convert-k6 ─────────────────────────────────────────
-  //
-  // Body (multipart/form-data):
-  //   csv      - k6 raw CSV file (--out csv)
-  //   config   - JSON string of K6ServiceEndpointConfig
-  //
-  // Response: { csv: string } — MicroViSim standard CSV
-
-  private handleConvertK6(req: Request, res: Response): void {
-    try {
-      const csvText = this.extractCsvText(req, res);
-      if (csvText === null) return;
-
-      const config = this.parseOptions<K6ServiceEndpointConfig>(req.body.config);
-      if (!config.nameMap) {
-        res.status(400).json({ error: "config.nameMap is required for k6 conversion." });
-        return;
-      }
-
-      const fullConfig: K6ServiceEndpointConfig = {
-        nameMap: config.nameMap,
-        replicaCounts: config.replicaCounts,
-      };
-      const standardCsv = new K6CsvConverter().convert(csvText, fullConfig);
-      res.status(200).json({ csv: standardCsv });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       res.status(400).json({ error: message });

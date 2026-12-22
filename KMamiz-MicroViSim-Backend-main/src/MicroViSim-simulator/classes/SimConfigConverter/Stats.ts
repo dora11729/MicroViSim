@@ -28,3 +28,9 @@ export function correlationT(r: number, df: number): number {
     if (df <= 0) return 0;
     return 1 - r ** 2 <= 0 ? Math.sign(r) * Infinity : r * Math.sqrt(df) / Math.sqrt(1 - r ** 2);
 }
+
+/** Whether y rises with x beyond what noise explains (r > 0, t ≥ 2). */
+export function risesWith(x: number[], y: number[]): boolean {
+    const r = pearsonCorrelation(x, y);
+    return r > 0 && correlationT(r, x.length - 2) >= 2;
+}

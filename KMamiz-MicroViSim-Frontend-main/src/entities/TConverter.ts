@@ -58,8 +58,3 @@ export interface ConverterRunOptions {
   mapeWeights?: { latency: number; errorRate: number; rps: number };
   mapeSamplesPerCandidate?: number;
 }
-
-export interface K6ConverterConfig {
-  nameMap: Record<string, { service: string; endpoint: string }>;
-  replicaCounts?: Record<string, number>;
-}

@@ -22,6 +22,7 @@ import {
   ServiceScaleUp,
 } from "../../entities/TSimConfigConverter";
 import { parseCsvLine } from "./CsvLineParser";
+import { risesWith } from "./Stats";
 
 interface ServiceLoad {
   scaleUps: ServiceScaleUp[];
@@ -42,9 +43,8 @@ export class MetricsExtractor {
   static readonly MIN_SLOTS_FOR_STATS = 6;
 
   /**
-   * Preferred floor. The k6 path is already 1-minute aggregated (K6CsvConverter emits
-   * one row per minute), and below a minute `rps × slotDuration` rounds to a handful of
-   * requests, so per-slot medians stop being estimates of anything.
+   * Preferred floor. Below a minute `rps × slotDuration` rounds to a handful of requests,
+   * so per-slot medians stop being estimates of anything.
    */
   static readonly PREFERRED_MIN_SLOT_SECONDS = 60;
 
@@ -52,8 +52,9 @@ export class MetricsExtractor {
   static readonly ABSOLUTE_MIN_SLOT_SECONDS = 1;
 
   /**
-   * Slots below this fraction of peak RPS form the baseline (latencyMs/jitterMs), keeping
-   * queueing delay — loadDriven's job — out of the resting latency. Not user-tunable:
+   * When latency rises with load, slots below this fraction of peak RPS form the baseline
+   * (latencyMs/jitterMs), keeping queueing delay — loadDriven's job — out of the resting
+   * latency. Not user-tunable:
    * there is no principled value to pick, and the grid search absorbs a rough baseline.
    */
   static readonly LOW_LOAD_FRACTION = 0.5;
@@ -311,7 +312,11 @@ export class MetricsExtractor {
     // ignore gap slots — whose p50/p95 are carried forward and whose errorRate is a
     // synthetic 0.
     const realSlots = slotStats.filter(s => !s.isGap);
-    const lowLoadSlots = realSlots.filter(s => s.rps < peakRps * MetricsExtractor.LOW_LOAD_FRACTION);
+    // Without load-driven latency there is no queueing to avoid, and low-load slots can be
+    // the slow ones (warm-up, idle pods), so the whole observation counts.
+    const lowLoadSlots = risesWith(realSlots.map(s => s.rps), realSlots.map(s => s.p50Ms))
+      ? realSlots.filter(s => s.rps < peakRps * MetricsExtractor.LOW_LOAD_FRACTION)
+      : [];
     const baselineSlots = lowLoadSlots.length > 0 ? lowLoadSlots : realSlots;
 
     const baselineP50Ms = this.median(baselineSlots.map(s => s.p50Ms));

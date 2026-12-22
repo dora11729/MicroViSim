@@ -1,22 +1,21 @@
 /**
  * CsvLineParser.ts
  *
- * Quote-aware CSV/TSV line splitting, shared by MetricsExtractor and K6CsvConverter
- * so a field containing the delimiter (e.g. an endpoint name with a comma) doesn't
- * silently shift every later column or get the whole row dropped by a column-count
- * mismatch check.
+ * Quote-aware CSV line splitting, so a field containing the delimiter (e.g. an
+ * endpoint name with a comma) doesn't silently shift every later column or get the
+ * whole row dropped by a column-count mismatch check.
  *
  * Scope: single-line fields only — a quoted field is not expected to span multiple
- * physical lines, since both callers split the input into lines before parsing.
+ * physical lines, since the caller splits the input into lines before parsing.
  */
 
 /**
- * Splits one CSV/TSV line into fields, honoring double-quoted fields (including
+ * Splits one CSV line into fields, honoring double-quoted fields (including
  * an escaped `""` for a literal quote inside a quoted field) per RFC4180-style
- * conventions. A `delimiter` char inside quotes is treated as literal content,
+ * conventions. A comma inside quotes is treated as literal content,
  * not a field separator.
  */
-export function parseCsvLine(line: string, delimiter: string = ","): string[] {
+export function parseCsvLine(line: string): string[] {
   const fields: string[] = [];
   let current = "";
   let inQuotes = false;
@@ -37,7 +36,7 @@ export function parseCsvLine(line: string, delimiter: string = ","): string[] {
       }
     } else if (ch === '"') {
       inQuotes = true;
-    } else if (ch === delimiter) {
+    } else if (ch === ",") {
       fields.push(current);
       current = "";
     } else {

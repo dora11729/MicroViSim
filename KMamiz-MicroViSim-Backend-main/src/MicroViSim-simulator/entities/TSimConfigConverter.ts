@@ -80,8 +80,9 @@ export interface EndpointObservedMetrics {
     /** Span actually covered by this endpoint's own rows (first → last timestamp). */
     observedSpanSeconds: number;
 
-    baselineP50Ms: number;      // median p50 during low-load, non-gap slots
-    baselineP95Ms: number;      // median p95 during low-load, non-gap slots
+    /** Medians over non-gap slots; low-load slots only when p50 rises with RPS. */
+    baselineP50Ms: number;
+    baselineP95Ms: number;
     peakRps: number;
     meanErrorRate: number;      // mean over non-gap slots only
 
