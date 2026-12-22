@@ -107,6 +107,10 @@ describe("ParameterDeriver latencyMs / jitterMs", () => {
   it("drops jitter when p95 does not exceed p50", () => {
     expect(latencies(100, 100)).toMatchObject({ latencyMs: 100, jitterMs: 0 });
   });
+
+  it("keeps sub-millisecond values", () => {
+    expect(latencies(0.25, 0.47)).toMatchObject({ latencyMs: 0.25, jitterMs: 0.22 });
+  });
 });
 
 describe("ParameterDeriver drift detection", () => {

@@ -10,6 +10,7 @@
  */
 
 import LoadSimulationPropagator from "../LoadSimulation/LoadSimulationPropagator";
+import SimulationRandom from "../SimulationRandom";
 import {
     ISimulatorRunner,
     SimulatorRunParams,
@@ -19,8 +20,6 @@ import { TCMetricsPerTimeSlot, TDependOnMapWithCallProbability } from "../../ent
 import { TSimulationEndpointMetric } from "../../entities/TSimConfigLoadSimulation";
 
 export class SimulatorRunnerAdapter implements ISimulatorRunner {
-    private readonly propagator = new LoadSimulationPropagator();
-
     /**
      * Total simulated requests per run, summed over all slots. Bounding the TOTAL rather
      * than the per-slot count keeps grid-search cost independent of slot count:
@@ -51,6 +50,7 @@ export class SimulatorRunnerAdapter implements ISimulatorRunner {
             slotReplicaCount,
             slotDurationSeconds,
             errorRate,
+            seed,
         } = params;
 
         // uniqueEndpointName 格式需與專案其他地方一致
@@ -145,7 +145,10 @@ export class SimulatorRunnerAdapter implements ISimulatorRunner {
 
         // ── 4. 執行模擬 ───────────────────────────────────────────────────────
 
-        const propagationResult = this.propagator.simulatePropagation(
+        // A seeded run must not inherit AR(1) noise or spike state from the previous run,
+        // hence a fresh propagator; otherwise two candidates with one seed still diverge.
+        if (seed !== undefined) SimulationRandom.getInstance().reset(seed);
+        const propagationResult = new LoadSimulationPropagator().simulatePropagation(
             endpointMetrics,
             dependOnMap,
             metricsPerTimeSlotMap,
@@ -182,11 +185,12 @@ export class SimulatorRunnerAdapter implements ISimulatorRunner {
                 continue;
             }
 
-            // p50 ← status=200 的 median，由 Welford mean/cv 依 LogNormal 換算（mean 會比 p50 高 e^(σ²/2)）。
+            // p50 ← status=200 的幾何平均：LogNormal 的幾何平均即中位數。不用 mean/√(1+CV²)
+            // 反推，因為長尾時 ~50 個樣本的 CV 會低估，p50 會高估約 30%。
             // 若該 slot 所有請求都失敗，latencyStatsByStatus 不會有 "200" 桶 → 0，
             // ConverterService 的 mask 會把這種 slot 排除，而不是拿 0 去比。
             const latencyStats = epStats.latencyStatsByStatus?.get("200");
-            p50BySlot.push(latencyStats ? latencyStats.mean / Math.sqrt(1 + latencyStats.cv ** 2) : 0);
+            p50BySlot.push(latencyStats?.geoMean ?? 0);
 
             errorRateBySlot.push(epStats.ownErrorCount / epStats.requestCount);
             simulatedRequestCountBySlot.push(epStats.requestCount);

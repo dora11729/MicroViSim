@@ -12,6 +12,7 @@
  */
 
 import { TCMetricsPerTimeSlot } from "../../src/MicroViSim-simulator/entities/TLoadSimulation";
+import LoadSimulationPropagator from "../../src/MicroViSim-simulator/classes/LoadSimulation/LoadSimulationPropagator";
 import { SimulatorRunnerAdapter } from "../../src/MicroViSim-simulator/classes/SimConfigConverter/SimulatorRunnerAdapter";
 import { SimulatorRunParams } from "../../src/MicroViSim-simulator/classes/SimConfigConverter/ConverterService";
 
@@ -27,8 +28,7 @@ function captureSlots(params: SimulatorRunParams): Map<string, TCMetricsPerTimeS
   const adapter = new SimulatorRunnerAdapter();
   let captured = new Map<string, TCMetricsPerTimeSlot>();
 
-  const propagator = (adapter as any).propagator;
-  jest.spyOn(propagator, "simulatePropagation").mockImplementation(((
+  jest.spyOn(LoadSimulationPropagator.prototype, "simulatePropagation").mockImplementation(((
     _metrics: unknown,
     _dep: unknown,
     slotMap: Map<string, TCMetricsPerTimeSlot>,
@@ -150,7 +150,31 @@ describe("SimulatorRunnerAdapter preserves the true utilisation ratio", () => {
   });
 });
 
+const jitterRun = (latencyMs: number, jitterMs: number, seed?: number) =>
+  new SimulatorRunnerAdapter().runEndpoint({
+    service: "svc",
+    endpoint: "GET /a",
+    delays: [{ type: "jitter", latencyMs, jitterMs }],
+    capacityPerReplica: 1000,
+    slotRps: Array(30).fill(50),
+    slotReplicaCount: Array(30).fill(1),
+    slotDurationSeconds: 60,
+    errorRate: 0,
+    seed,
+  });
+
+const median = (v: number[]) => [...v].sort((a, b) => a - b)[Math.floor(v.length / 2)];
+
 describe("SimulatorRunnerAdapter p50BySlot", () => {
+  it("holds the median under a long tail", () => {
+    // p95/p50 ≈ 12.8; mean/√(1+CV²) read this as 0.39–0.45.
+    expect(median(jitterRun(0.31, 3.66, 1).p50BySlot)).toBeCloseTo(0.31, 1);
+  });
+
+  it("replays a run for the same seed", () => {
+    expect(jitterRun(2, 3, 7).p50BySlot).toEqual(jitterRun(2, 3, 7).p50BySlot);
+  });
+
   it("reports the median, not the mean", () => {
     // p50 100, p95 400: the mean sits near 143, well outside the bounds below.
     const { p50BySlot } = new SimulatorRunnerAdapter().runEndpoint({

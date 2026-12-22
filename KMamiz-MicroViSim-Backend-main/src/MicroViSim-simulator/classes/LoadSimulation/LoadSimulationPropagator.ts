@@ -113,14 +113,19 @@ export default class LoadSimulationPropagator {
 
 
     // for compute latency CV(// Use Welford's algorithm to calculate CV and avoid overflow issues when computing variance)
-    const onlineLatencyStats = new Map<string, Map<string, { count: number; mean: number; m2: number }>>();
-    const onlineOwnLatencyStats = new Map<string, Map<string, { count: number; mean: number; m2: number }>>();
-    const updateOnlineStats = (stats: { count: number; mean: number; m2: number }, x: number) => {
+    const onlineLatencyStats = new Map<string, Map<string, { count: number; mean: number; m2: number; logSum: number; logCount: number }>>();
+    const onlineOwnLatencyStats = new Map<string, Map<string, { count: number; mean: number; m2: number; logSum: number; logCount: number }>>();
+    const updateOnlineStats = (stats: { count: number; mean: number; m2: number; logSum: number; logCount: number }, x: number) => {
       stats.count += 1;
       const delta = x - stats.mean;
       stats.mean += delta / stats.count;
       const delta2 = x - stats.mean;
       stats.m2 += delta * delta2;
+      // Zero latencies (replica = 0) have no log; they would drag the geometric mean to 0.
+      if (x > 0) {
+        stats.logSum += Math.log(x);
+        stats.logCount += 1;
+      }
     };
 
     // (endpoint::requestId) pairs on each request's current call path. A request may reach
@@ -324,10 +329,10 @@ export default class LoadSimulationPropagator {
       }
 
       if (!onlineLatencyStats.has(uniqueEndpointName)) {
-        onlineLatencyStats.set(uniqueEndpointName, new Map<string, { count: number; mean: number; m2: number }>());
+        onlineLatencyStats.set(uniqueEndpointName, new Map<string, { count: number; mean: number; m2: number; logSum: number; logCount: number }>());
       }
       if (!onlineOwnLatencyStats.has(uniqueEndpointName)) {
-        onlineOwnLatencyStats.set(uniqueEndpointName, new Map<string, { count: number; mean: number; m2: number }>());
+        onlineOwnLatencyStats.set(uniqueEndpointName, new Map<string, { count: number; mean: number; m2: number; logSum: number; logCount: number }>());
       }
       const statMap = onlineLatencyStats.get(uniqueEndpointName)!;
       const ownStatMap = onlineOwnLatencyStats.get(uniqueEndpointName)!;
@@ -335,10 +340,10 @@ export default class LoadSimulationPropagator {
       for (const reqId of filteredRequestIds) {
         const statusCode = currentStatus.get(reqId) ? "200" : "500";
         if (!statMap.has(statusCode)) {
-          statMap.set(statusCode, { count: 0, mean: 0, m2: 0 });
+          statMap.set(statusCode, { count: 0, mean: 0, m2: 0, logSum: 0, logCount: 0 });
         }
         if (!ownStatMap.has(statusCode)) {
-          ownStatMap.set(statusCode, { count: 0, mean: 0, m2: 0 });
+          ownStatMap.set(statusCode, { count: 0, mean: 0, m2: 0, logSum: 0, logCount: 0 });
         }
         updateOnlineStats(statMap.get(statusCode)!, totalLatencyMap.get(reqId)!);
         updateOnlineStats(ownStatMap.get(statusCode)!, ownLatencyMap.get(reqId)!);
@@ -384,7 +389,7 @@ export default class LoadSimulationPropagator {
 
     for (const [uniqueEndpointName, statMap] of onlineLatencyStats.entries()) {
       const prevStats = endpointStats.get(uniqueEndpointName)!;
-      const latencyStatsByStatus = new Map<string, { mean: number; cv: number; p95: number }>();
+      const latencyStatsByStatus = new Map<string, { mean: number; cv: number; p95: number; geoMean?: number }>();
       const ownLatencyStatsByStatus = new Map<string, { mean: number; cv: number; p95: number }>();
       const ownStatMap = onlineOwnLatencyStats.get(uniqueEndpointName)!;
 
@@ -394,7 +399,8 @@ export default class LoadSimulationPropagator {
           const stdDev = Math.sqrt(variance);
           const cv = statsData.mean !== 0 ? stdDev / statsData.mean : 0;
           const p95 = statsData.mean + 1.645 * stdDev; // Approximate P95 using mean + 1.645*stdDev for normal distribution
-          latencyStatsByStatus.set(status, { mean: statsData.mean, cv, p95 });
+          const geoMean = statsData.logCount > 0 ? Math.exp(statsData.logSum / statsData.logCount) : 0;
+          latencyStatsByStatus.set(status, { mean: statsData.mean, cv, p95, geoMean });
         } else {
           latencyStatsByStatus.set(status, { mean: 0, cv: 0, p95: 0 });
         }

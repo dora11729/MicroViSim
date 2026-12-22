@@ -111,11 +111,14 @@ export class ParameterDeriver {
   /**
    * latencyMs ← baseline p50, jitterMs ← baseline p95 − p50 (the paper's Table 8).
    * Low-load slots keep queueing delay (loadDriven's job) out of the baseline.
+   * Two decimals, not whole ms: sub-millisecond services (sidecar-measured p50 ≈ 0.25ms)
+   * would otherwise be lifted to 1ms and lose their jitter entirely.
    */
   private deriveLatencyAndJitter(m: EndpointObservedMetrics): { latencyMs: number; jitterMs: number } {
+    const round2 = (v: number) => Math.round(v * 100) / 100;
     return {
-      latencyMs: Math.max(1, Math.round(m.baselineP50Ms)),
-      jitterMs: Math.max(0, Math.round(m.baselineP95Ms - m.baselineP50Ms)),
+      latencyMs: Math.max(0.01, round2(m.baselineP50Ms)),
+      jitterMs: Math.max(0, round2(m.baselineP95Ms - m.baselineP50Ms)),
     };
   }
 

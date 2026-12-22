@@ -84,6 +84,8 @@ export interface SimulatorRunParams {
     /** Wall-clock length of one slot; needed to keep loadDriven's utilisation honest. */
     slotDurationSeconds: number;
     errorRate: number;             // 0–1 fraction, fixed from Layer 2 (not grid-searched)
+    /** Random seed for this run; unset leaves the shared random stream as it is. */
+    seed?: number;
 }
 
 export interface SimulatorRunResult {
@@ -812,6 +814,9 @@ export class ConverterService {
                 slotReplicaCount,
                 slotDurationSeconds: observed.slotDurationSeconds,
                 errorRate: derived.errorRate,
+                // Every candidate replays the same seeds (common random numbers), so MAPE
+                // differences come from the parameters, not from which run rolled a spike.
+                seed: i + 1,
             });
 
             samples.push(this.computeMape(simResult, observed));
