@@ -11,6 +11,8 @@ export interface RawMetricRow {
     p95Ms: number;
     errorRate: number;        // 0–1
     replicaCount: number;
+    /** Mean CPU usage per replica ÷ CPU request, as HPA sees it (0.75 = 75%); absent on rows left blank. */
+    cpuUtil?: number;
 }
 
 /**
@@ -59,12 +61,6 @@ export interface SlotGrid {
     reason: string;
 }
 
-export interface ServiceScaleUp {
-    /** Service RPS at the last sample before the replica count increased. */
-    rps: number;
-    replicasBefore: number;
-}
-
 /** Derived summary for a single endpoint, used by ParameterDeriver */
 export interface EndpointObservedMetrics {
     service: string;
@@ -86,10 +82,8 @@ export interface EndpointObservedMetrics {
     peakRps: number;
     meanErrorRate: number;      // mean over non-gap slots only
 
-    /** HPA scale-ups of this endpoint's service; RPS is summed across the service's endpoints. */
-    serviceScaleUps: ServiceScaleUp[];
-    /** max over time of serviceRps / replicas — bounds capacity when the service never scaled up. */
-    serviceMaxRpsPerReplica: number;
+    /** Median RPS per replica at 100% CPU, over the whole service (RPS summed across its endpoints). */
+    serviceCapacityPerReplica: number;
 
     /**
      * OLS slope of p50 over the slot index — i.e. ms per SLOT, not per hour.
@@ -135,10 +129,6 @@ export interface DerivationDiagnostics {
 
     /** True when the endpoint had too few slots to infer patterns; see MIN_SLOTS_FOR_STATS. */
     insufficientSlots: boolean;
-
-    /** "scale-up": inverted from observed HPA scale-ups; "no-scale-bound": lower bound, service never scaled. */
-    capacitySource: "scale-up" | "no-scale-bound";
-    scaleUpCount: number;
 }
 
 /**
@@ -162,18 +152,6 @@ export interface DerivedEndpointParams {
     driftMode: "time" | "request" | "request-with-recovery";
 
     diagnostics: DerivationDiagnostics;   // Diagnostics (not written to YAML, used by Layer 3 and for reporting)
-}
-
-export interface ParameterDeriverOptions {
-    /**
-     * The REAL system's HPA settings, used to invert its scale-ups into capacityPerReplica.
-     * Not MicroViSim's — the data was produced by the real HPA.
-     * Kubernetes' tolerance is the controller-wide --horizontal-pod-autoscaler-tolerance,
-     * so it applies even though HPA manifests don't mention it.
-     * Defaults: targetUtilization 0.7, tolerance 0.1 (Kubernetes default)
-     */
-    hpaTargetUtilization?: number;
-    hpaTolerance?: number;
 }
 
 // ─── Layer 3：ConverterService ──────────────────────────────────────────────

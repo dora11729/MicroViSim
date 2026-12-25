@@ -16,7 +16,6 @@ import { MetricsExtractor } from "./MetricsExtractor";
 import { ParameterDeriver } from "./ParameterDeriver";
 import { ConverterService, ConverterServiceOptions } from "./ConverterService";
 import { SimulatorRunnerAdapter } from "./SimulatorRunnerAdapter";
-import { ParameterDeriverOptions } from "../../entities/TSimConfigConverter";
 
 // multer: store uploaded CSV in memory (same pattern as upload endpoint)
 const upload = multer({ storage: multer.memoryStorage() });
@@ -47,11 +46,7 @@ export default class ConverterHandler extends IRequestHandler {
       const metrics = new MetricsExtractor().extract(csvText);
 
       // Layer 2
-      const deriverOptions: ParameterDeriverOptions = {
-        hpaTargetUtilization: options.hpaTargetUtilization ?? 0.7,
-        hpaTolerance: options.hpaTolerance ?? 0.1,
-      };
-      const derived = new ParameterDeriver(deriverOptions).derive(metrics);
+      const derived = new ParameterDeriver().derive(metrics);
 
       // Layer 3
       const serviceOptions: ConverterServiceOptions = {
@@ -112,11 +107,6 @@ export default class ConverterHandler extends IRequestHandler {
 // ─── Request option types (for documentation / frontend contract) ─────────────
 
 interface ConverterRunOptions {
-  // ParameterDeriver options
-  /** The real system's HPA target and tolerance, used to invert its scale-ups. */
-  hpaTargetUtilization?: number;
-  hpaTolerance?: number;
-
   // ConverterService options
   mapeWeights?: { latency: number; errorRate: number; rps: number };
   mapeSamplesPerCandidate?: number;

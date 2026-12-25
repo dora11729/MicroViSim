@@ -246,20 +246,30 @@ describe("minimum-data guards", () => {
     const config = convert(csv).config;
 
     expect(config.errorRatePercentage).toBeCloseTo(5, 3);
-    // No scale-up: 20 rps / 4 replicas / (0.7 × 1.1) × 1.2 headroom = 7.79, rounded up.
-    expect(config.capacityPerReplica).toBe(7.8);
+    expect(config.capacityPerReplica).toBe(10); // 20 rps / (4 replicas × 0.5)
     const jitter = config.delays.find(d => d.type === "jitter");
     expect(jitter?.latencyMs).toBeGreaterThan(0);
   });
 
   it("throws when the CSV has no parseable data rows", () => {
-    const csv = [CSV_HEADER, "not,a,valid,row,at,all,really,nope"].join("\n");
+    const csv = [CSV_HEADER, "not,a,valid,row,at,all,really,nope,never"].join("\n");
     expect(() => new MetricsExtractor().extract(csv)).toThrow(/no parseable data rows/);
   });
 
   it("throws when required columns are missing", () => {
     const csv = ["timestamp,service,endpoint", "2024-01-01T00:00:00Z,a,b"].join("\n");
     expect(() => new MetricsExtractor().extract(csv)).toThrow(/missing required columns/);
+  });
+
+  it("throws when only cpu_util is missing", () => {
+    const csv = buildEvenCsv(2, 60).replace(",cpu_util", "").replace(/,0\.5$/gm, "");
+    expect(() => new MetricsExtractor().extract(csv)).toThrow(/missing required columns: cpu_util/);
+  });
+
+  it("names a service that has no CPU sample", () => {
+    const [, ...blank] = buildEvenCsv(2, 60, () => ({ cpuUtil: "" }), "cart").split("\n");
+    const csv = [buildEvenCsv(2, 60), ...blank].join("\n");
+    expect(() => new MetricsExtractor().extract(csv)).toThrow(/cpu_util for: cart$/);
   });
 });
 

@@ -14,7 +14,7 @@
  *   latencyMs          ← baselineP50Ms (median p50; low-load slots only when latency rises with load)
  *   jitterMs           ← baselineP95Ms − baselineP50Ms
  *   errorRate          ← meanErrorRate, floored to 2 decimals of a percent
- *   capacityPerReplica ← inverted from the real HPA's scale-ups (see deriveCapacityPerReplica)
+ *   capacityPerReplica ← median RPS per replica at 100% CPU (see deriveCapacityPerReplica)
  *   driftRatePerSlot   ← driftSlopeMsPerSlot            (ms per CALIBRATION slot)
  *   driftMode          ← inferred from drift pattern (monotonic vs sawtooth)
  *
@@ -29,33 +29,14 @@ import {
   TimeSlotStats,
   DerivedEndpointParams,
   DerivationDiagnostics,
-  ParameterDeriverOptions,
   slotsPerHourFor,
 } from "../../entities/TSimConfigConverter";
 import { MetricsExtractor } from "./MetricsExtractor";
 import { correlationT, pearsonCorrelation } from "./Stats";
 
 export class ParameterDeriver {
-  // Assumed estimate, not derived from data: a never-scaled service's capacity is only
-  // bounded from below. Revisit once more measurements are available.
-  private static readonly NO_SCALE_HEADROOM = 1.2;
-
   /** Drift below this is too small to be worth simulating; t ≥ 2 separately rules out noise. */
   private static readonly MIN_DRIFT_MS_PER_HOUR = 2.0;
-
-  private readonly hpaTargetUtilization: number;
-  private readonly hpaTolerance: number;
-
-  constructor(options: ParameterDeriverOptions = {}) {
-    this.hpaTargetUtilization = options.hpaTargetUtilization ?? 0.7;
-    this.hpaTolerance         = options.hpaTolerance ?? 0.1;
-
-    if (!(this.hpaTargetUtilization > 0 && this.hpaTargetUtilization <= 1)) {
-      throw new Error(`hpaTargetUtilization must be in (0, 1], got ${this.hpaTargetUtilization}.`);
-    }
-    if (!(this.hpaTolerance >= 0)) {
-      throw new Error(`hpaTolerance must be >= 0, got ${this.hpaTolerance}.`);
-    }  }
 
   /**
    * Main entry point.
@@ -79,7 +60,7 @@ export class ParameterDeriver {
   private deriveOne(m: EndpointObservedMetrics): DerivedEndpointParams {
     const { latencyMs, jitterMs } = this.deriveLatencyAndJitter(m);
     const errorRate  = this.deriveErrorRate(m);
-    const capacity   = this.deriveCapacityPerReplica(m);
+    const capacityPerReplica = this.deriveCapacityPerReplica(m);
 
     const {
       hasDrift,
@@ -94,15 +75,11 @@ export class ParameterDeriver {
       latencyMs,
       jitterMs,
       errorRate,
-      capacityPerReplica: capacity.value,
+      capacityPerReplica,
       hasDrift,
       driftRatePerSlot,
       driftMode,
-      diagnostics: {
-        ...diagnostics,
-        capacitySource: capacity.source,
-        scaleUpCount: m.serviceScaleUps.length,
-      },
+      diagnostics,
     };
   }
 
@@ -131,33 +108,13 @@ export class ParameterDeriver {
   }
 
   /**
-   * capacityPerReplica ← inverted from the real HPA.
-   *
-   * HPA scales up once utilisation / target exceeds 1 + tolerance, where
-   * utilisation = RPS / (capacityPerReplica × replicas). So:
-   *   - each scale-up: capacity ≈ RPS_scale / (replicas_before × target × (1 + tolerance)),
-   *     averaged over all scale-ups;
-   *   - no scale-up: utilisation never exceeded the threshold, so
-   *     capacity ≥ max(RPS / replicas) / (target × (1 + tolerance)). That is only a lower
-   *     bound; the estimate is bound × NO_SCALE_HEADROOM.
+   * capacityPerReplica ← median of RPS / (replicas × CPU utilisation).
+   * CPU, because that is the utilisation both the real HPA and the simulator's act on.
    *
    * Unit: requests/second per replica — duration-independent.
    */
-  private deriveCapacityPerReplica(m: EndpointObservedMetrics): {
-    value: number;
-    source: "scale-up" | "no-scale-bound";
-  } {
-    const threshold = this.hpaTargetUtilization * (1 + this.hpaTolerance);
-
-    if (m.serviceScaleUps.length > 0) {
-      const estimates = m.serviceScaleUps.map(e => e.rps / (e.replicasBefore * threshold));
-      const mean = estimates.reduce((s, v) => s + v, 0) / estimates.length;
-      return { value: Math.max(0.01, Math.round(mean * 100) / 100), source: "scale-up" };
-    }
-
-    const estimate = m.serviceMaxRpsPerReplica / threshold * ParameterDeriver.NO_SCALE_HEADROOM;
-    // Round up so the estimate never falls below the bound.
-    return { value: Math.max(0.01, Math.ceil(estimate * 100 - 1e-9) / 100), source: "no-scale-bound" };
+  private deriveCapacityPerReplica(m: EndpointObservedMetrics): number {
+    return Math.max(0.01, Math.round(m.serviceCapacityPerReplica * 100) / 100);
   }
 
   /**
@@ -192,7 +149,7 @@ export class ParameterDeriver {
     hasDrift: boolean;
     driftRatePerSlot: number;
     driftMode: "time" | "request" | "request-with-recovery";
-    diagnostics: Omit<DerivationDiagnostics, "capacitySource" | "scaleUpCount">;
+    diagnostics: DerivationDiagnostics;
   } {
     const slotsPerHour = slotsPerHourFor(m.slotDurationSeconds);
     const rpsValues = m.slotStats.filter(s => !s.isGap).map(s => s.rps);

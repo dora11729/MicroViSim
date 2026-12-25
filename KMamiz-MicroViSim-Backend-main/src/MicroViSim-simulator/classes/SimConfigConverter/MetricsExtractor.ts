@@ -2,8 +2,9 @@
  * Layer 1 of the Auto-Converter pipeline.
  *
  * Standard CSV format (one row per sample per endpoint):
- *   timestamp,service,endpoint,rps,p50_ms,p95_ms,error_rate,replica_count
- *   2024-01-01T00:00:00Z,auth-service,POST /login,42.3,85,210,0.002,2
+ *   timestamp,service,endpoint,rps,p50_ms,p95_ms,error_rate,replica_count,cpu_util
+ *   2024-01-01T00:00:00Z,auth-service,POST /login,42.3,85,210,0.002,2,0.75
+ * cpu_util is CPU usage ÷ CPU request, averaged over replicas; single rows may leave it blank.
  *
  * Rows are bucketed into contiguous fixed-duration time slots whose length is derived
  * from the CSV's own sampling interval — NOT forced to 24 hourly buckets. Most load
@@ -19,15 +20,9 @@ import {
   TimeSlotStats,
   SlotGrid,
   EndpointObservedMetrics,
-  ServiceScaleUp,
 } from "../../entities/TSimConfigConverter";
 import { parseCsvLine } from "./CsvLineParser";
 import { risesWith } from "./Stats";
-
-interface ServiceLoad {
-  scaleUps: ServiceScaleUp[];
-  maxRpsPerReplica: number;
-}
 
 export class MetricsExtractor {
   /**
@@ -76,12 +71,12 @@ export class MetricsExtractor {
     // One grid for the whole CSV so every endpoint shares the same slot DURATION and
     // per-slot units stay comparable. Each endpoint still gets its own WINDOW below.
     const grid = this.chooseSlotGrid(rows, slotDurationSecondsOverride);
-    const serviceLoads = this.deriveServiceLoads(rows, grid.slotDurationSeconds);
+    const capacities = this.deriveServiceCapacities(rows, grid.slotDurationSeconds);
 
     const result = new Map<string, EndpointObservedMetrics>();
     for (const [key, endpointRows] of grouped.entries()) {
-      const load = serviceLoads.get(endpointRows[0].service)!;
-      result.set(key, this.deriveEndpointMetrics(endpointRows, grid, load));
+      const capacity = capacities.get(endpointRows[0].service)!;
+      result.set(key, this.deriveEndpointMetrics(endpointRows, grid, capacity));
     }
 
     return result;
@@ -114,6 +109,7 @@ export class MetricsExtractor {
       const p95Ms        = parseFloat(cols[header.indexOf("p95_ms")]);
       const errorRate    = parseFloat(cols[header.indexOf("error_rate")]);
       const replicaCount = parseInt(cols[header.indexOf("replica_count")], 10);
+      const cpuUtil      = parseFloat(cols[header.indexOf("cpu_util")]); // NaN when blank
 
       // parseFloat/parseInt/new Date don't throw on bad input — they produce NaN /
       // Invalid Date, which would otherwise silently poison every median/regression
@@ -135,6 +131,7 @@ export class MetricsExtractor {
         p95Ms,
         errorRate,
         replicaCount,
+        cpuUtil: cpuUtil > 0 ? cpuUtil : undefined,
       });
     }
 
@@ -146,7 +143,7 @@ export class MetricsExtractor {
   }
 
   private validateHeader(header: string[]): void {
-    const required = ["timestamp", "service", "endpoint", "rps", "p50_ms", "p95_ms", "error_rate", "replica_count"];
+    const required = ["timestamp", "service", "endpoint", "rps", "p50_ms", "p95_ms", "error_rate", "replica_count", "cpu_util"];
     const missing = required.filter(col => !header.includes(col));
     if (missing.length > 0) {
       throw new Error(`CSV is missing required columns: ${missing.join(", ")}`);
@@ -234,16 +231,16 @@ export class MetricsExtractor {
     return Math.floor(spanSeconds / Math.max(1, slotDurationSeconds)) + 1;
   }
 
-  // ─── Service load (HPA) ────────────────────────────────────────────────────
+  // ─── Service capacity ──────────────────────────────────────────────────────
 
   /**
-   * Per-service load series for inverting HPA behaviour. HPA scales a service on its
-   * total load, so each slot sums the endpoints' RPS rather than looking at one endpoint.
+   * RPS per replica at 100% CPU, per service. CPU is spent on all of a service's endpoints
+   * together, so each slot sums their RPS rather than looking at one endpoint.
    */
-  private deriveServiceLoads(
+  private deriveServiceCapacities(
     rows: RawMetricRow[],
     slotDurationSeconds: number,
-  ): Map<string, ServiceLoad> {
+  ): Map<string, number> {
     const byService = new Map<string, RawMetricRow[]>();
     for (const row of rows) {
       if (!byService.has(row.service)) byService.set(row.service, []);
@@ -251,7 +248,8 @@ export class MetricsExtractor {
     }
 
     const slotMs = Math.max(1, slotDurationSeconds) * 1000;
-    const result = new Map<string, ServiceLoad>();
+    const result = new Map<string, number>();
+    const unmeasured: string[] = [];
 
     for (const [service, serviceRows] of byService.entries()) {
       const startMs = Math.min(...serviceRows.map(r => r.timestamp.getTime()));
@@ -262,31 +260,25 @@ export class MetricsExtractor {
         slots.get(idx)!.push(row);
       }
 
-      const series = Array.from(slots.entries())
-        .sort(([a], [b]) => a - b)
-        .map(([, slotRows]) => {
-          const byEndpoint = new Map<string, number[]>();
-          for (const r of slotRows) {
-            if (!byEndpoint.has(r.endpoint)) byEndpoint.set(r.endpoint, []);
-            byEndpoint.get(r.endpoint)!.push(r.rps);
-          }
-          const rps = Array.from(byEndpoint.values()).reduce((sum, v) => sum + this.median(v), 0);
-          const replicas = Math.max(1, Math.round(this.median(slotRows.map(r => r.replicaCount))));
-          return { rps, replicas };
-        });
-
-      const scaleUps: ServiceScaleUp[] = [];
-      for (let i = 1; i < series.length; i++) {
-        if (series[i].replicas > series[i - 1].replicas) {
-          // Last sample the old replica count served — the load HPA was evaluating.
-          scaleUps.push({ rps: series[i - 1].rps, replicasBefore: series[i - 1].replicas });
+      const estimates = Array.from(slots.values()).flatMap(slotRows => {
+        const byEndpoint = new Map<string, number[]>();
+        for (const r of slotRows) {
+          if (!byEndpoint.has(r.endpoint)) byEndpoint.set(r.endpoint, []);
+          byEndpoint.get(r.endpoint)!.push(r.rps);
         }
-      }
-
-      result.set(service, {
-        scaleUps,
-        maxRpsPerReplica: Math.max(...series.map(s => s.rps / s.replicas)),
+        const rps = Array.from(byEndpoint.values()).reduce((sum, v) => sum + this.median(v), 0);
+        const replicas = Math.max(1, Math.round(this.median(slotRows.map(r => r.replicaCount))));
+        const cpuUtils = slotRows.flatMap(r => r.cpuUtil ?? []);
+        return rps > 0 && cpuUtils.length > 0 ? [rps / (replicas * this.median(cpuUtils))] : [];
       });
+
+      // Median, so warm-up slots burning extra CPU don't drag the capacity down.
+      if (estimates.length > 0) result.set(service, this.median(estimates));
+      else unmeasured.push(service);
+    }
+
+    if (unmeasured.length > 0) {
+      throw new Error(`No row with both traffic and cpu_util for: ${unmeasured.join(", ")}`);
     }
 
     return result;
@@ -297,7 +289,7 @@ export class MetricsExtractor {
   private deriveEndpointMetrics(
     rows: RawMetricRow[],
     grid: SlotGrid,
-    serviceLoad: ServiceLoad,
+    serviceCapacityPerReplica: number,
   ): EndpointObservedMetrics {
     const sorted = [...rows].sort((a, b) => a.timestamp.getTime() - b.timestamp.getTime());
     const slotStats = this.aggregateBySlot(sorted, grid.slotDurationSeconds);
@@ -340,8 +332,7 @@ export class MetricsExtractor {
       baselineP95Ms,
       peakRps,
       meanErrorRate,
-      serviceScaleUps: serviceLoad.scaleUps,
-      serviceMaxRpsPerReplica: serviceLoad.maxRpsPerReplica,
+      serviceCapacityPerReplica,
       driftSlopeMsPerSlot,
     };
   }

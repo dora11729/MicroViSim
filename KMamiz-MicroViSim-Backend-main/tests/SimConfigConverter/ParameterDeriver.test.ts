@@ -1,18 +1,18 @@
 import { MetricsExtractor } from "../../src/MicroViSim-simulator/classes/SimConfigConverter/MetricsExtractor";
 import { ParameterDeriver } from "../../src/MicroViSim-simulator/classes/SimConfigConverter/ParameterDeriver";
-import { ParameterDeriverOptions } from "../../src/MicroViSim-simulator/entities/TSimConfigConverter";
-import { buildDriftCsv, buildEvenCsv } from "./csvFixtures";
+import { buildDriftCsv, buildEvenCsv, CSV_HEADER } from "./csvFixtures";
 
 const KEY = "auth-service::POST /login";
 
-const HEADER = "timestamp,service,endpoint,rps,p50_ms,p95_ms,error_rate,replica_count";
+const row = (minute: number, rps: number, replicas: number, endpoint = "GET /a", errorRate = 0, cpu: number | "" = 0.5) =>
+  `${new Date(Date.UTC(2024, 0, 1) + minute * 60_000).toISOString()},svc,${endpoint},${rps},100,150,${errorRate},${replicas},${cpu}`;
 
-const row = (minute: number, rps: number, replicas: number, endpoint = "GET /a", errorRate = 0) =>
-  `${new Date(Date.UTC(2024, 0, 1) + minute * 60_000).toISOString()},svc,${endpoint},${rps},100,150,${errorRate},${replicas}`;
+const cpuRow = (minute: number, rps: number, replicas: number, cpu: number | "", endpoint?: string) =>
+  row(minute, rps, replicas, endpoint, 0, cpu);
 
-const derive = (rows: string[], options: ParameterDeriverOptions = {}) => {
-  const metrics = new MetricsExtractor().extract([HEADER, ...rows].join("\n"));
-  return new ParameterDeriver(options).derive(metrics).get("svc::GET /a")!;
+const derive = (rows: string[]) => {
+  const metrics = new MetricsExtractor().extract([CSV_HEADER, ...rows].join("\n"));
+  return new ParameterDeriver().derive(metrics).get("svc::GET /a")!;
 };
 
 const latencies = (p50: number, p95: number) =>
@@ -28,11 +28,6 @@ const driftOf = (p50s: Array<number | null>) => {
   return { hasDrift, driftMode };
 };
 
-// 70 rps on 1 replica, then HPA adds a second one.
-const oneScaleUp = [row(0, 60, 1), row(1, 65, 1), row(2, 70, 1), row(3, 80, 2)];
-// Peaks at 30 rps on 2 replicas without ever scaling.
-const noScale = [row(0, 10, 2), row(1, 30, 2), row(2, 20, 2)];
-
 function deriveFor(csv: string) {
   const metrics = new MetricsExtractor().extract(csv);
   const derived = new ParameterDeriver().derive(metrics);
@@ -40,47 +35,19 @@ function deriveFor(csv: string) {
 }
 
 describe("ParameterDeriver capacityPerReplica", () => {
-  it("inverts a scale-up with target and tolerance", () => {
-    const d = derive(oneScaleUp);
-    expect(d.capacityPerReplica).toBe(90.91); // 70 / (1 × 0.7 × 1.1)
-    expect(d.diagnostics.capacitySource).toBe("scale-up");
-    expect(d.diagnostics.scaleUpCount).toBe(1);
-  });
-
-  it("averages several scale-ups", () => {
-    const d = derive([...oneScaleUp, row(4, 154, 2), row(5, 200, 3)]);
-    expect(d.capacityPerReplica).toBe(95.45); // mean(70 / 0.77, 154 / (2 × 0.77))
+  it("takes the median RPS per replica at full CPU", () => {
+    const rows = [cpuRow(0, 60, 1, 0.5), cpuRow(1, 65, 1, 0.5), cpuRow(2, 80, 2, 0.4)];
+    expect(derive(rows).capacityPerReplica).toBe(120); // median(120, 130, 100)
   });
 
   it("sums the service's endpoints", () => {
-    const rows = oneScaleUp.flatMap(r => {
-      const [ts, , , rps, , , , replicas] = r.split(",");
-      const half = Number(rps) / 2;
-      return ["GET /a", "GET /b"].map(ep => `${ts},svc,${ep},${half},100,150,0,${replicas}`);
-    });
-    expect(derive(rows).capacityPerReplica).toBe(90.91);
+    const rows = ["GET /a", "GET /b"].map(ep => cpuRow(0, 30, 1, 0.5, ep));
+    expect(derive(rows).capacityPerReplica).toBe(120);
   });
 
-  it("scales the lower bound by headroom when the service never scaled", () => {
-    const d = derive(noScale);
-    expect(d.capacityPerReplica).toBe(23.38); // ceil((30 / 2) / 0.77 × 1.2)
-    expect(d.diagnostics.capacitySource).toBe("no-scale-bound");
-  });
-
-  it("keeps the observed peak below the scale-up threshold on replay", () => {
-    const cap = derive(noScale).capacityPerReplica;
-    const ratio = (30 / (cap * 2)) / 0.7;
-    expect(ratio).toBeLessThanOrEqual(1.1);
-  });
-
-  it("honours custom HPA settings", () => {
-    const d = derive(oneScaleUp, { hpaTargetUtilization: 0.5, hpaTolerance: 0 });
-    expect(d.capacityPerReplica).toBe(140);
-  });
-
-  it("rejects an out-of-range target", () => {
-    expect(() => new ParameterDeriver({ hpaTargetUtilization: 0 })).toThrow(/hpaTargetUtilization/);
-    expect(() => new ParameterDeriver({ hpaTolerance: -0.1 })).toThrow(/hpaTolerance/);
+  it("skips slots without CPU or traffic", () => {
+    const rows = [cpuRow(0, 60, 1, ""), cpuRow(1, 60, 1, 0), cpuRow(2, 0, 1, 0.1), cpuRow(3, 60, 1, 0.6)];
+    expect(derive(rows).capacityPerReplica).toBe(100);
   });
 });
 

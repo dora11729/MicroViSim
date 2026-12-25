@@ -2,11 +2,11 @@
  * Shared CSV builders for the Auto-Converter tests.
  *
  * Everything here produces the standard MicroViSim CSV format:
- *   timestamp,service,endpoint,rps,p50_ms,p95_ms,error_rate,replica_count
+ *   timestamp,service,endpoint,rps,p50_ms,p95_ms,error_rate,replica_count,cpu_util
  */
 
 export const CSV_HEADER =
-  "timestamp,service,endpoint,rps,p50_ms,p95_ms,error_rate,replica_count";
+  "timestamp,service,endpoint,rps,p50_ms,p95_ms,error_rate,replica_count,cpu_util";
 
 export interface SampleSpec {
   /** Seconds since the start of the test. */
@@ -16,6 +16,7 @@ export interface SampleSpec {
   p95Ms?: number;
   errorRate?: number;
   replicaCount?: number;
+  cpuUtil?: number | "";
 }
 
 const BASE_MS = Date.UTC(2024, 0, 1, 0, 0, 0);
@@ -36,6 +37,7 @@ export function buildCsv(
       (s.p95Ms ?? 150).toString(),
       (s.errorRate ?? 0).toString(),
       (s.replicaCount ?? 2).toString(),
+      (s.cpuUtil ?? 0.5).toString(),
     ].join(",");
   });
   return [CSV_HEADER, ...rows].join("\n");

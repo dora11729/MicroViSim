@@ -40,7 +40,7 @@ describe("MetricsExtractor slot bucketing", () => {
     // Two endpoints, one of which only appears at the very end of the window.
     const early = buildEvenCsv(20, 60, () => ({}), "svc-a", "GET /a");
     const lateRows = [5, 6, 7, 8, 9, 10].map(i =>
-      `${new Date(Date.UTC(2024, 0, 1) + (i + 60) * 60 * 1000).toISOString()},svc-b,GET /b,5,80,120,0,1`);
+      `${new Date(Date.UTC(2024, 0, 1) + (i + 60) * 60 * 1000).toISOString()},svc-b,GET /b,5,80,120,0,1,0.5`);
     const csv = [early, ...lateRows].join("\n");
 
     const metrics = new MetricsExtractor().extract(csv);
@@ -156,9 +156,9 @@ describe("MetricsExtractor slot grid selection", () => {
     // Mostly 60s spacing with a single 10-minute hole partway through.
     const offsets = [0, 60, 120, 180, 240, 840, 900, 960, 1020, 1080];
     const csv = [
-      "timestamp,service,endpoint,rps,p50_ms,p95_ms,error_rate,replica_count",
+      "timestamp,service,endpoint,rps,p50_ms,p95_ms,error_rate,replica_count,cpu_util",
       ...offsets.map(o =>
-        `${new Date(Date.UTC(2024, 0, 1) + o * 1000).toISOString()},auth-service,POST /login,10,100,150,0,2`),
+        `${new Date(Date.UTC(2024, 0, 1) + o * 1000).toISOString()},auth-service,POST /login,10,100,150,0,2,0.5`),
     ].join("\n");
 
     const m = new MetricsExtractor().extract(csv).get(KEY)!;

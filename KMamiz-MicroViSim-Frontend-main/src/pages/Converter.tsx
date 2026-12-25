@@ -85,17 +85,9 @@ const TYPE_COLOR: Record<
   loadDriven: "primary",
 };
 
-const DEFAULT_OPTIONS: Required<
-  Pick<
-    ConverterRunOptions,
-    | "hpaTargetUtilization"
-    | "hpaTolerance"
-  >
-> & {
+const DEFAULT_OPTIONS: {
   mapeWeights: { latency: string; errorRate: string; rps: string };
 } = {
-  hpaTargetUtilization: 0.7,
-  hpaTolerance: 0.1,
   mapeWeights: { latency: "0.5", errorRate: "0.3", rps: "0.2" },
 };
 
@@ -136,8 +128,6 @@ function buildRunOptions(form: typeof DEFAULT_OPTIONS): ConverterRunOptions {
   }
 
   return {
-    hpaTargetUtilization: form.hpaTargetUtilization,
-    hpaTolerance: form.hpaTolerance,
     mapeWeights: weights,
   };
 }
@@ -352,50 +342,12 @@ export default function Converter() {
                   {file ? file.name : "Click to select CSV file"}
                 </Typography>
                 <Typography variant="caption" color="text.secondary" display="block" mt={1}>
-                  Required columns: timestamp, service, endpoint, rps, p50_ms, p95_ms, error_rate, replica_count
+                  Required columns: timestamp, service, endpoint, rps, p50_ms, p95_ms, error_rate, replica_count,
+                  cpu_util (CPU usage ÷ request, e.g. 0.75)
                 </Typography>
               </Paper>
 
               <Accordion disableGutters>
-                <AccordionSummary expandIcon={<ExpandMoreIcon />}>
-                  <Typography variant="body2" fontWeight={600}>
-                    Derivation options (Layer 2)
-                  </Typography>
-                </AccordionSummary>
-                <AccordionDetails>
-                  <Grid container spacing={2}>
-                    <Grid item xs={12} sm={6}>
-                      <TextField
-                        label="hpaTargetUtilization"
-                        size="small"
-                        fullWidth
-                        type="number"
-                        inputProps={{ step: 0.05, min: 0.05, max: 1 }}
-                        value={options.hpaTargetUtilization}
-                        onChange={(e) =>
-                          updateOption("hpaTargetUtilization", parseFloat(e.target.value) || 0.7)
-                        }
-                      />
-                    </Grid>
-                    <Grid item xs={12} sm={6}>
-                      <TextField
-                        label="hpaTolerance"
-                        size="small"
-                        fullWidth
-                        type="number"
-                        inputProps={{ step: 0.05, min: 0 }}
-                        value={options.hpaTolerance}
-                        onChange={(e) => {
-                          const v = parseFloat(e.target.value);
-                          updateOption("hpaTolerance", Number.isNaN(v) ? 0.1 : v);
-                        }}
-                      />
-                    </Grid>
-                  </Grid>
-                </AccordionDetails>
-              </Accordion>
-
-              <Accordion disableGutters sx={{ mt: 1 }}>
                 <AccordionSummary expandIcon={<ExpandMoreIcon />}>
                   <Typography variant="body2" fontWeight={600}>
                     Scoring options (Layer 3)

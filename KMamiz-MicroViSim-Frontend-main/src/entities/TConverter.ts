@@ -52,9 +52,6 @@ export interface ConverterResult {
 }
 
 export interface ConverterRunOptions {
-  /** The real system's HPA target and tolerance, used to invert its scale-ups. */
-  hpaTargetUtilization?: number;
-  hpaTolerance?: number;
   mapeWeights?: { latency: number; errorRate: number; rps: number };
   mapeSamplesPerCandidate?: number;
 }

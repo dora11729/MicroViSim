@@ -35,9 +35,9 @@
  * through unchanged.
  *
  * Grid search scope (to avoid combinatorial explosion):
- *   - Only latencyMs and capacityPerReplica are grid-searched (highest impact)
+ *   - Only latencyMs is grid-searched (highest impact)
  *   - jitterMs, driftRate, errorRate are fixed from Layer 2 (formula-derived)
- *   - capacityPerReplica is only searched for loadDriven endpoints (see gridSearch)
+ *   - capacityPerReplica is measured and also drives autoscaling, so it isn't bent to fit latency
  */
 
 import { TSimulationEndpointDelay } from "../../entities/TSimConfigLoadSimulation";
@@ -182,8 +182,8 @@ export class ConverterService {
         // Step 2: build initial delay array from derived params (per-slot units)
         const initialDelays = this.buildDelays(selectedTypes, derived, observed);
 
-        // Step 3: grid search over latencyMs × capacityPerReplica
-        const { bestDelays, bestCapacity, bestMape } = this.gridSearch(
+        // Step 3: grid search over latencyMs
+        const { bestDelays, bestMape } = this.gridSearch(
             observed,
             derived,
             initialDelays,
@@ -200,7 +200,7 @@ export class ConverterService {
             service: derived.service,
             endpoint: derived.endpoint,
             delays: emittedDelays,
-            capacityPerReplica: bestCapacity,
+            capacityPerReplica: derived.capacityPerReplica,
             errorRatePercentage: Math.round(derived.errorRate * 10000) / 100,  // 0.0023 → 0.23
             mape: bestMape,
             selectedTypes,
@@ -691,14 +691,6 @@ export class ConverterService {
             );
         }
 
-        if (derived.diagnostics.capacitySource === "no-scale-bound") {
-            notes.push(
-                `service ${derived.service} never scaled up; capacityPerReplica is the lower bound ` +
-                `implied by HPA not triggering, times an assumed 1.2. ` +
-                `Only valid if the real service ran under an HPA.`,
-            );
-        }
-
         if (mape.comparedSlotCount < MetricsExtractor.MIN_SLOTS_FOR_STATS) {
             notes.push(
                 `MAPE was computed over only ${mape.comparedSlotCount} comparable slot(s); ` +
@@ -759,19 +751,10 @@ export class ConverterService {
         observed: EndpointObservedMetrics,
         derived: DerivedEndpointParams,
         initialDelays: TSimulationEndpointDelay[],
-    ): { bestDelays: TSimulationEndpointDelay[]; bestCapacity: number; bestMape: MapeScores } {
+    ): { bestDelays: TSimulationEndpointDelay[]; bestMape: MapeScores } {
         const latencyRange = this.buildSearchRange(derived.latencyMs, ConverterService.SEARCH_RANGE_PCT, ConverterService.SEARCH_STEPS);
 
-        // capacityPerReplica only ever reaches LatencySimulator.computeLoadDriven. With no
-        // loadDriven entry in the delay array it is read and discarded, so searching it is
-        // SEARCH_STEPS identical simulations whose winner is decided by simulator noise.
-        const searchesCapacity = initialDelays.some(d => d.type === "loadDriven");
-        const capacityRange = searchesCapacity
-            ? this.buildSearchRange(derived.capacityPerReplica, ConverterService.SEARCH_RANGE_PCT, ConverterService.SEARCH_STEPS)
-            : [derived.capacityPerReplica];
-
         let bestDelays = initialDelays;
-        let bestCapacity = derived.capacityPerReplica;
         let bestMape: MapeScores = {
             latency: Infinity, errorRate: Infinity, rps: Infinity, weighted: Infinity,
             weightedStdDev: Infinity, sampleCount: 0, comparedSlotCount: 0,
@@ -780,25 +763,22 @@ export class ConverterService {
         const slotRps = observed.slotStats.map(s => s.rps);
 
         for (const latencyMs of latencyRange) {
-            for (const capacity of capacityRange) {
-                const candidateDelays = this.buildDelays(
-                    initialDelays.map(d => d.type),
-                    derived,
-                    observed,
-                    latencyMs,
-                );
+            const candidateDelays = this.buildDelays(
+                initialDelays.map(d => d.type),
+                derived,
+                observed,
+                latencyMs,
+            );
 
-                const mape = this.evaluateCandidate(derived, candidateDelays, capacity, slotRps, observed);
+            const mape = this.evaluateCandidate(derived, candidateDelays, slotRps, observed);
 
-                if (mape.weighted < bestMape.weighted) {
-                    bestMape = mape;
-                    bestDelays = candidateDelays;
-                    bestCapacity = capacity;
-                }
+            if (mape.weighted < bestMape.weighted) {
+                bestMape = mape;
+                bestDelays = candidateDelays;
             }
         }
 
-        return { bestDelays, bestCapacity, bestMape };
+        return { bestDelays, bestMape };
     }
 
     /**
@@ -810,7 +790,6 @@ export class ConverterService {
     private evaluateCandidate(
         derived: DerivedEndpointParams,
         delays: TSimulationEndpointDelay[],
-        capacity: number,
         slotRps: number[],
         observed: EndpointObservedMetrics,
     ): MapeScores {
@@ -822,7 +801,7 @@ export class ConverterService {
                 service: derived.service,
                 endpoint: derived.endpoint,
                 delays,
-                capacityPerReplica: capacity,
+                capacityPerReplica: derived.capacityPerReplica,
                 slotRps,
                 slotReplicaCount,
                 slotDurationSeconds: observed.slotDurationSeconds,
