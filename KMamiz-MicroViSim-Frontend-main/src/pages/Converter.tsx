@@ -343,7 +343,7 @@ export default function Converter() {
                 </Typography>
                 <Typography variant="caption" color="text.secondary" display="block" mt={1}>
                   Required columns: timestamp, service, endpoint, rps, p50_ms, p95_ms, error_rate, replica_count,
-                  cpu_util (CPU usage ÷ request, e.g. 0.75)
+                  cpu_util
                 </Typography>
               </Paper>
 
@@ -621,6 +621,9 @@ export default function Converter() {
                 3. <strong>ConverterService</strong> — select delay types and grid-search for lowest MAPE
               </Typography>
               <Divider sx={{ my: 1.5 }} />
+              <Typography variant="caption" color="text.secondary" display="block" mb={1}>
+                <strong>cpu_util</strong> — CPU usage ÷ request, e.g. 0.75
+              </Typography>
               <Typography variant="caption" color="text.secondary">
                 Output can be exported as loadSimulation YAML and applied directly to the simulator editor.
               </Typography>
