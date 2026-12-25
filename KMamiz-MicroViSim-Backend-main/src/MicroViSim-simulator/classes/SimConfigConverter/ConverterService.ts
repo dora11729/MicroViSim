@@ -12,7 +12,7 @@
  * Delay type selection heuristics:
  *   stable      → low jitter (CV < 0.2), no drift, no load correlation
  *   jitter      → high jitter (CV ≥ 0.2), no drift, no load correlation
- *   spike       → a slot's p50 reaches 2× the median p50 of slots under similar load
+ *   spike       → a slot's p50 and p95 both reach 2× their medians under similar load
  *   gradualDrift → monotonically increasing p50 over time (drift detected)
  *   loadDriven  → significant positive correlation between RPS and p50 (t ≥ 2)
  *   (loadDriven and gradualDrift both firing → partial correlation keeps the supported one(s))
@@ -123,7 +123,7 @@ export class ConverterService {
     /** Grid search tries ±30% around the derived value in 7 steps; odd, so the centre is tried. */
     private static readonly SEARCH_RANGE_PCT = 0.3;
     private static readonly SEARCH_STEPS = 7;
-    /** p50 surge that counts as a spike: spikeMagnitude ≥ 1 cannot express less than 2×. */
+    /** p50 and p95 surge that counts as a spike: spikeMagnitude ≥ 1 cannot express less than 2×. */
     private static readonly SPIKE_RATIO_THRESHOLD = 2.0;
     /** Similar load: RPS between 0.5× and 2× the slot's own. */
     private static readonly SIMILAR_LOAD_MIN = 0.5;
@@ -287,12 +287,13 @@ export class ConverterService {
             reasons["loadDriven"] = loadReason;
         }
 
-        // 2. spike: any slot's p50 surges past threshold × its similar-load peers
-        const maxSpikeRatio = Math.max(0, ...this.p50SurgeBySlot(observed));
-        if (maxSpikeRatio >= ConverterService.SPIKE_RATIO_THRESHOLD) {
+        // 2. spike: any slot's p50 and p95 surge past threshold × its similar-load peers
+        const maxSpikeRatio = Math.max(0, ...this.spikeSurgeBySlot(observed));
+        if (maxSpikeRatio > 0) {
             types.push("spike");
             reasons["spike"] =
-                `max slot p50 ÷ similar-load median p50=${maxSpikeRatio.toFixed(1)} ≥ ${ConverterService.SPIKE_RATIO_THRESHOLD}`;
+                `max slot p50 ÷ similar-load median p50=${maxSpikeRatio.toFixed(1)}, ` +
+                `p95 also ≥ ${ConverterService.SPIKE_RATIO_THRESHOLD}×`;
         }
 
         // 3. gradualDrift: Layer 2 drift detection (thresholded on the ms/hour slope)
@@ -488,20 +489,20 @@ export class ConverterService {
     }
 
     /**
-     * spikeMagnitude / duty cycle / duration ← slots whose p50 surge crosses the threshold.
+     * spikeMagnitude / duty cycle / duration ← spiking slots (see spikeSurgeBySlot).
      *
      * magnitude:  median(p50 surge) − 1 across spiking slots. The overlay ADDS
      *             runningTotal × magnitude, so a surge to r× the usual latency needs r − 1.
      * duration:   median run-length (in SLOTS) of consecutive spiking slots.
      * probability: derived FROM the duty cycle, not equal to it — see spikeProbabilityFor.
      *
-     * Falls back to conservative defaults if no slot crosses the threshold.
+     * Falls back to conservative defaults if no slot is spiking.
      */
     private deriveSpikeParams(
         observed: EndpointObservedMetrics,
     ): { spikeMagnitude: number; spikeProbability: number; spikeDuration: number } {
-        const surge = this.p50SurgeBySlot(observed);
-        const isSpiking = surge.map(r => r >= ConverterService.SPIKE_RATIO_THRESHOLD);
+        const surge = this.spikeSurgeBySlot(observed);
+        const isSpiking = surge.map(r => r > 0);
         const spikingCount = isSpiking.filter(Boolean).length;
         const realSlotCount = observed.slotStats.filter(s => !s.isGap).length;
 
@@ -537,23 +538,29 @@ export class ConverterService {
     }
 
     /**
-     * Each slot's p50 divided by the median p50 of slots under similar load. p50 rather than
-     * the tail, because the simulator's spike slows every request in the slot; similar load,
-     * so that queueing (loadDriven's job) and slow low-load warm-up are not surges. Gap slots
-     * carry forward old percentiles, so they score 0.
+     * How many times its usual p50 each spiking slot reaches; 0 for slots that aren't spiking.
+     *
+     * The simulator's spike slows every request in the slot, so p50 and p95 must both surge.
+     * p95 alone is a wider tail; p50 alone is usually a coarse histogram bucket boundary.
+     * "Usual" is the median under similar load, so that queueing (loadDriven's job) and slow
+     * low-load warm-up are not surges. Gap slots carry forward old percentiles, so they score 0.
      */
-    private p50SurgeBySlot(observed: EndpointObservedMetrics): number[] {
+    private spikeSurgeBySlot(observed: EndpointObservedMetrics): number[] {
         const realSlots = observed.slotStats.filter(s => !s.isGap);
         const minLoad = risesWith(realSlots.map(s => s.rps), realSlots.map(s => s.p50Ms))
             ? ConverterService.SIMILAR_LOAD_MIN_LOAD_DRIVEN
             : ConverterService.SIMILAR_LOAD_MIN;
         return observed.slotStats.map(slot => {
             if (slot.isGap) return 0;
-            const usualP50 = this.median(
-                realSlots
-                    .filter(s => s.rps >= slot.rps * minLoad && s.rps <= slot.rps * ConverterService.SIMILAR_LOAD_MAX)
-                    .map(s => s.p50Ms));
-            return usualP50 > 0 ? slot.p50Ms / usualP50 : 0;
+            const peers = realSlots.filter(s =>
+                s.rps >= slot.rps * minLoad && s.rps <= slot.rps * ConverterService.SIMILAR_LOAD_MAX);
+            const surgeOf = (key: "p50Ms" | "p95Ms") => {
+                const usual = this.median(peers.map(s => s[key]));
+                return usual > 0 ? slot[key] / usual : 0;
+            };
+            const p50Surge = surgeOf("p50Ms");
+            const isSpiking = Math.min(p50Surge, surgeOf("p95Ms")) >= ConverterService.SPIKE_RATIO_THRESHOLD;
+            return isSpiking ? p50Surge : 0;
         });
     }
 

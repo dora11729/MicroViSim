@@ -90,10 +90,11 @@ function pipeline(csv: string, runnerFor: (p50: number[], err: number[]) => ISim
 
 type Slot = { rps?: number; p50Ms?: number; p95Ms?: number };
 
-/** 8 one-minute slots at rps 20, p50 100, p95 150 unless overridden. */
+/** 8 one-minute slots at rps 20, p50 100 and p95 1.5× p50 unless overridden. */
 function spikeOf(overrides: Record<number, Slot>) {
   const csv = buildCsv(Array.from({ length: 8 }, (_, i) => ({
-    offsetSeconds: i * 60, rps: 20, p50Ms: 100, p95Ms: 150, errorRate: 0, replicaCount: 1, ...overrides[i],
+    offsetSeconds: i * 60, rps: 20, p50Ms: 100, p95Ms: 1.5 * (overrides[i]?.p50Ms ?? 100),
+    errorRate: 0, replicaCount: 1, ...overrides[i],
   })));
   return convert(csv).config.delays.find(d => d.type === "spike");
 }
@@ -407,6 +408,10 @@ describe("ConverterService spike", () => {
 
   it("ignores a tail that widens while p50 holds", () => {
     expect(spikeOf({ 3: { p95Ms: 10000 } })).toBeUndefined();
+  });
+
+  it("ignores a p50 surge the tail does not follow", () => {
+    expect(spikeOf({ 3: { p50Ms: 210, p95Ms: 290 } })).toBeUndefined(); // p95 only 1.9×
   });
 
   it("finds a spike lasting almost half the test", () => {
