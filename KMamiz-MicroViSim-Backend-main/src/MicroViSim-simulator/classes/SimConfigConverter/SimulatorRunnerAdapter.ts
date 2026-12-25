@@ -11,6 +11,7 @@
 
 import LoadSimulationPropagator from "../LoadSimulation/LoadSimulationPropagator";
 import SimulationRandom from "../SimulationRandom";
+import SimulatorUtils from "../SimulatorUtils";
 import {
     ISimulatorRunner,
     SimulatorRunParams,
@@ -55,7 +56,9 @@ export class SimulatorRunnerAdapter implements ISimulatorRunner {
 
         // uniqueEndpointName 格式需與專案其他地方一致
         const uniqueEndpointName = `${service}-${endpoint}`;
-        const uniqueServiceName = service;
+        // Keyed the way the propagator looks it up; any other key silently falls back to
+        // capacity 1 and replica 1, which hides the load from loadDriven.
+        const uniqueServiceName = SimulatorUtils.extractUniqueServiceNameFromEndpointName(uniqueEndpointName);
 
         // ── 1. TSimulationEndpointMetric[] ───────────────────────────────────
         // 校準時以 leaf node 跑（無 dependOn）。uniqueEndpointName 必須設定，

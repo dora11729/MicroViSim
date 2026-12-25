@@ -13,12 +13,14 @@
 
 import { TCMetricsPerTimeSlot } from "../../src/MicroViSim-simulator/entities/TLoadSimulation";
 import LoadSimulationPropagator from "../../src/MicroViSim-simulator/classes/LoadSimulation/LoadSimulationPropagator";
+import SimulatorUtils from "../../src/MicroViSim-simulator/classes/SimulatorUtils";
 import { SimulatorRunnerAdapter } from "../../src/MicroViSim-simulator/classes/SimConfigConverter/SimulatorRunnerAdapter";
 import { SimulatorRunParams } from "../../src/MicroViSim-simulator/classes/SimConfigConverter/ConverterService";
 
 const SERVICE = "auth-service";
 const ENDPOINT = "POST /login";
 const UNIQUE_ENDPOINT = `${SERVICE}-${ENDPOINT}`;
+const UNIQUE_SERVICE = SimulatorUtils.extractUniqueServiceNameFromEndpointName(UNIQUE_ENDPOINT);
 
 /**
  * Captures the per-slot maps the adapter hands to the propagator, without running a
@@ -57,8 +59,8 @@ function baseParams(overrides: Partial<SimulatorRunParams> = {}): SimulatorRunPa
 
 /** rho exactly as LatencySimulator.computeLoadDriven would compute it. */
 function simulatedRho(slot: TCMetricsPerTimeSlot): number {
-  const replicas = slot.getServiceReplicaCount(SERVICE);
-  const capacity = slot.getServiceCapacityPerReplica(SERVICE) * replicas;
+  const replicas = slot.getServiceReplicaCount(UNIQUE_SERVICE);
+  const capacity = slot.getServiceCapacityPerReplica(UNIQUE_SERVICE) * replicas;
   const requestCount = slot.getEntryPointRequestCount(UNIQUE_ENDPOINT);
   return requestCount / (capacity * 3600);
 }
@@ -130,7 +132,7 @@ describe("SimulatorRunnerAdapter preserves the true utilisation ratio", () => {
     expect(idle.getEntryPointRequestCount(UNIQUE_ENDPOINT)).toBe(0);
     // A literal 0 capacity would make capacityPerHour 0 and rho Infinity → clamped to
     // 0.95, i.e. fake saturation.
-    expect(idle.getServiceCapacityPerReplica(SERVICE)).toBeGreaterThan(0);
+    expect(idle.getServiceCapacityPerReplica(UNIQUE_SERVICE)).toBeGreaterThan(0);
   });
 
   it("creates one slot per entry in slotRps, not a fixed 24", () => {
@@ -145,8 +147,19 @@ describe("SimulatorRunnerAdapter preserves the true utilisation ratio", () => {
     const slots = captureSlots(baseParams({
       slotReplicaCount: [1, 2, 3, 4, 5, 6],
     }));
-    const replicas = Array.from(slots.values()).map(s => s.getServiceReplicaCount(SERVICE));
+    const replicas = Array.from(slots.values()).map(s => s.getServiceReplicaCount(UNIQUE_SERVICE));
     expect(replicas).toEqual([1, 2, 3, 4, 5, 6]);
+  });
+});
+
+describe("SimulatorRunnerAdapter loadDriven", () => {
+  it("slows latency by 1 / (1 − utilisation) through the real propagator", () => {
+    const { p50BySlot } = new SimulatorRunnerAdapter().runEndpoint(baseParams({
+      delays: [{ type: "loadDriven", latencyMs: 10, jitterMs: 0 }],
+      slotRps: [10, 50, 80, 80],
+      slotReplicaCount: [2, 2, 2, 4], // utilisation 0.1, 0.5, 0.8, 0.4
+    }));
+    expect(p50BySlot.map(v => Math.round(v * 10) / 10)).toEqual([11.1, 20, 50, 16.7]);
   });
 });
 
