@@ -6,17 +6,24 @@ import {
   SimulatorRunParams,
   SimulatorRunResult,
 } from "../../src/MicroViSim-simulator/classes/SimConfigConverter/ConverterService";
+import { SimulatorRunnerAdapter } from "../../src/MicroViSim-simulator/classes/SimConfigConverter/SimulatorRunnerAdapter";
 import { buildCsv, buildDriftCsv, buildEvenCsv, CSV_HEADER, SampleSpec } from "./csvFixtures";
 
 const KEY = "auth-service::POST /login";
 
-/** Deterministic stand-in — these tests are about units, not fit quality. */
-class FlatRunner implements ISimulatorRunner {
+/**
+ * Deterministic stand-in — these tests are about units, not fit quality. loadDriven and
+ * gradualDrift fit perfectly and jitter stays flat, so calibration keeps what was selected.
+ */
+class TrendRunner implements ISimulatorRunner {
+  constructor(private readonly observedP50: number[]) {}
+
   runEndpoint(params: SimulatorRunParams): SimulatorRunResult {
     const n = params.slotRps.length;
     const mk = (f: (i: number) => number) => Array.from({ length: n }, (_, i) => f(i));
+    const followsTrend = params.delays.some(d => d.type === "loadDriven" || d.type === "gradualDrift");
     return {
-      p50BySlot: mk(() => 100),
+      p50BySlot: mk(i => (followsTrend ? this.observedP50[i] : 100)),
       errorRateBySlot: mk(() => 0),
       rpsBySlot: mk(i => params.slotRps[i] ?? 0),
       simulatedRequestCountBySlot: mk(() => 100),
@@ -58,8 +65,8 @@ class PerfectRunner implements ISimulatorRunner {
 function convert(csv: string) {
   const metrics = new MetricsExtractor().extract(csv);
   const derived = new ParameterDeriver().derive(metrics);
-  const result = new ConverterService(new FlatRunner(), { mapeSamplesPerCandidate: 1 })
-    .convert(metrics, derived);
+  const runner = new TrendRunner(metrics.get(KEY)!.slotStats.map(s => s.p50Ms));
+  const result = new ConverterService(runner, { mapeSamplesPerCandidate: 1 }).convert(metrics, derived);
   return {
     observed: metrics.get(KEY)!,
     derived: derived.get(KEY)!,
@@ -105,11 +112,25 @@ const WOBBLE = [0, 8, -8];
 const NOISE = [2, -1, -2, 1, 0];
 const rampRps = T.map(t => 20 + 2 * t + WOBBLE[t % 3]);
 
+/** What the pattern alone suggests, before calibration checks the fit. */
 function loadVsDrift(rps: number[], p50Of: (rps: number, t: number) => number) {
   const p50 = T.map(t => p50Of(rps[t], t) + NOISE[t % 5]);
-  return convert(buildCsv(T.map(t => ({
+  const metrics = new MetricsExtractor().extract(buildCsv(T.map(t => ({
     offsetSeconds: t * 60, rps: rps[t], p50Ms: p50[t], p95Ms: p50[t] * 1.5, errorRate: 0,
   }))));
+  const derived = new ParameterDeriver().derive(metrics).get(KEY)!;
+  const selection = (new ConverterService(new TrendRunner(p50)) as any).selectDelayTypes(metrics.get(KEY)!, derived);
+  return { derived, selection };
+}
+
+/** Twelve minutes on one replica of capacity 50, through the real simulator. */
+function calibrated(utilOf: (t: number) => number, p50Of: (util: number, t: number) => number) {
+  const metrics = new MetricsExtractor().extract(buildEvenCsv(12, 60, t => {
+    const util = utilOf(t), p50 = p50Of(util, t);
+    return { rps: 50 * util, p50Ms: p50, p95Ms: p50 * 1.2, replicaCount: 1, cpuUtil: util };
+  }));
+  return new ConverterService(new SimulatorRunnerAdapter())
+    .convert(metrics, new ParameterDeriver().derive(metrics)).convertedEndpoints.get(KEY)!;
 }
 
 /**
@@ -450,37 +471,63 @@ describe("ConverterService loadDriven", () => {
 
 describe("ConverterService load vs drift", () => {
   it("keeps only loadDriven when p50 follows RPS", () => {
-    const { config } = loadVsDrift(rampRps, rps => 100 + 2 * rps);
-    expect(config.selectedTypes).toEqual(["loadDriven"]);
-    expect(config.selectionReasons.loadDriven).toMatch(/gradualDrift dropped/);
+    const { selection } = loadVsDrift(rampRps, rps => 100 + 2 * rps);
+    expect(selection.selectedTypes).toEqual(["loadDriven"]);
+    expect(selection.selectionReasons.loadDriven).toMatch(/gradualDrift dropped/);
   });
 
   it("keeps only gradualDrift when p50 follows time", () => {
-    const { config } = loadVsDrift(rampRps, (_, t) => 100 + 3 * t);
-    expect(config.selectedTypes).toEqual(["gradualDrift"]);
-    expect(config.selectionReasons.gradualDrift).toMatch(/loadDriven dropped/);
+    const { selection } = loadVsDrift(rampRps, (_, t) => 100 + 3 * t);
+    expect(selection.selectedTypes).toEqual(["gradualDrift"]);
+    expect(selection.selectionReasons.gradualDrift).toMatch(/loadDriven dropped/);
   });
 
   it("keeps both and takes the drift rate with RPS removed", () => {
-    const { derived, config } = loadVsDrift(rampRps, (rps, t) => 100 + 2 * rps + 3 * t);
-    const drift = config.delays.find(d => d.type === "gradualDrift");
-    if (drift?.type !== "gradualDrift") throw new Error("expected gradualDrift");
-    expect(config.selectedTypes).toEqual(["loadDriven", "gradualDrift"]);
+    const { derived, selection } = loadVsDrift(rampRps, (rps, t) => 100 + 2 * rps + 3 * t);
+    expect(selection.selectedTypes).toEqual(["loadDriven", "gradualDrift"]);
     expect(derived.driftRatePerSlot).toBeCloseTo(7, 0); // raw slope includes the load rise
-    expect(drift.driftRate / 60).toBeCloseTo(3, 0);
+    expect(selection.driftRatePerSlot).toBeCloseTo(3, 0);
   });
 
   it("keeps loadDriven when RPS and time are collinear", () => {
-    const { config } = loadVsDrift(T.map(t => 20 + 2 * t), rps => 100 + 2 * rps);
-    expect(config.selectedTypes).toEqual(["loadDriven"]);
-    expect(config.selectionReasons.loadDriven).toMatch(/cannot be separated/);
+    const { selection } = loadVsDrift(T.map(t => 20 + 2 * t), rps => 100 + 2 * rps);
+    expect(selection.selectedTypes).toEqual(["loadDriven"]);
+    expect(selection.selectionReasons.loadDriven).toMatch(/cannot be separated/);
   });
 
   it("skips the resolution when only load fires", () => {
     // Falling RPS keeps the p50 slope negative, so no drift candidate.
     const fallingRps = T.map(t => 60 - t + WOBBLE[t % 3]);
-    const { config } = loadVsDrift(fallingRps, rps => 100 + 2 * rps);
+    const { selection } = loadVsDrift(fallingRps, rps => 100 + 2 * rps);
+    expect(selection.selectedTypes).toEqual(["loadDriven"]);
+    expect(selection.selectionReasons.loadDriven).not.toMatch(/partial/);
+  });
+});
+
+describe("ConverterService calibration", () => {
+  const ramp = (t: number) => 0.1 + 0.065 * t; // utilisation 0.10 → 0.82
+
+  it("keeps loadDriven when latency follows its formula", () => {
+    const config = calibrated(ramp, util => 100 / (1 - util));
     expect(config.selectedTypes).toEqual(["loadDriven"]);
-    expect(config.selectionReasons.loadDriven).not.toMatch(/partial/);
+  });
+
+  it("drops loadDriven when latency rises far less than its formula", () => {
+    const config = calibrated(ramp, util => 100 + 30 * util);
+    expect(config.selectedTypes).toEqual(["jitter"]);
+    expect(config.selectionReasons.jitter).toMatch(/jitter [\d.]+, .*loadDriven [\d.]+/);
+  });
+
+  it("keeps a drift the data clearly shows", () => {
+    expect(calibrated(() => 0.2, (_, t) => 100 + 20 * t).selectedTypes).toEqual(["gradualDrift"]);
+  });
+
+  it("drops a drift too small to improve the fit", () => {
+    expect(calibrated(() => 0.2, (_, t) => 100 + 0.1 * t).selectedTypes).toEqual(["jitter"]);
+  });
+
+  it("reports the warm-up it left out", () => {
+    const { slotModel } = calibrated(() => 0.2, (_, t) => (t < 2 ? 3000 : 100));
+    expect(slotModel.notes).toContainEqual("first 2 of 12 slots left out of latency as warm-up.");
   });
 });

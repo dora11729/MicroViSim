@@ -22,7 +22,7 @@ import {
   EndpointObservedMetrics,
 } from "../../entities/TSimConfigConverter";
 import { parseCsvLine } from "./CsvLineParser";
-import { risesWith } from "./Stats";
+import { median, similarLoadSlots, warmupLength } from "./Stats";
 
 export class MetricsExtractor {
   /**
@@ -47,10 +47,9 @@ export class MetricsExtractor {
   static readonly ABSOLUTE_MIN_SLOT_SECONDS = 1;
 
   /**
-   * When latency rises with load, slots below this fraction of peak RPS form the baseline
-   * (latencyMs/jitterMs), keeping queueing delay — loadDriven's job — out of the resting
-   * latency. Not user-tunable:
-   * there is no principled value to pick, and the grid search absorbs a rough baseline.
+   * Slots below this fraction of peak RPS form loadDriven's baseline, keeping queueing
+   * delay — loadDriven's job — out of the resting latency. Not user-tunable: there is no
+   * principled value to pick, and the grid search absorbs a rough baseline.
    */
   static readonly LOW_LOAD_FRACTION = 0.5;
 
@@ -182,7 +181,7 @@ export class MetricsExtractor {
     const deltas: number[] = [];
     for (let i = 1; i < times.length; i++) deltas.push((times[i] - times[i - 1]) / 1000);
     const nativeIntervalSeconds = deltas.length > 0
-      ? Math.max(MetricsExtractor.ABSOLUTE_MIN_SLOT_SECONDS, Math.round(this.median(deltas)))
+      ? Math.max(MetricsExtractor.ABSOLUTE_MIN_SLOT_SECONDS, Math.round(median(deltas)))
       : MetricsExtractor.PREFERRED_MIN_SLOT_SECONDS;
 
     if (override && override > 0) {
@@ -266,14 +265,14 @@ export class MetricsExtractor {
           if (!byEndpoint.has(r.endpoint)) byEndpoint.set(r.endpoint, []);
           byEndpoint.get(r.endpoint)!.push(r.rps);
         }
-        const rps = Array.from(byEndpoint.values()).reduce((sum, v) => sum + this.median(v), 0);
-        const replicas = Math.max(1, Math.round(this.median(slotRows.map(r => r.replicaCount))));
+        const rps = Array.from(byEndpoint.values()).reduce((sum, v) => sum + median(v), 0);
+        const replicas = Math.max(1, Math.round(median(slotRows.map(r => r.replicaCount))));
         const cpuUtils = slotRows.flatMap(r => r.cpuUtil ?? []);
-        return rps > 0 && cpuUtils.length > 0 ? [rps / (replicas * this.median(cpuUtils))] : [];
+        return rps > 0 && cpuUtils.length > 0 ? [rps / (replicas * median(cpuUtils))] : [];
       });
 
       // Median, so warm-up slots burning extra CPU don't drag the capacity down.
-      if (estimates.length > 0) result.set(service, this.median(estimates));
+      if (estimates.length > 0) result.set(service, median(estimates));
       else unmeasured.push(service);
     }
 
@@ -292,11 +291,14 @@ export class MetricsExtractor {
     serviceCapacityPerReplica: number,
   ): EndpointObservedMetrics {
     const sorted = [...rows].sort((a, b) => a.timestamp.getTime() - b.timestamp.getTime());
-    const slotStats = this.aggregateBySlot(sorted, grid.slotDurationSeconds);
+    const allSlots = this.aggregateBySlot(sorted, grid.slotDurationSeconds);
+    const warmupSlotCount = this.countWarmupSlots(allSlots);
+    const slotStats = allSlots.slice(warmupSlotCount).map((s, slotIndex) => ({ ...s, slotIndex }));
 
     // This endpoint's OWN observed window, not the CSV-wide span — see aggregateBySlot.
     const observedSpanSeconds =
-      (sorted[sorted.length - 1].timestamp.getTime() - sorted[0].timestamp.getTime()) / 1000;
+      (sorted[sorted.length - 1].timestamp.getTime() - sorted[0].timestamp.getTime()) / 1000
+      - warmupSlotCount * grid.slotDurationSeconds;
 
     const peakRps = Math.max(...slotStats.map(s => s.rps));
 
@@ -304,16 +306,12 @@ export class MetricsExtractor {
     // ignore gap slots — whose p50/p95 are carried forward and whose errorRate is a
     // synthetic 0.
     const realSlots = slotStats.filter(s => !s.isGap);
-    // Without load-driven latency there is no queueing to avoid, and low-load slots can be
-    // the slow ones (warm-up, idle pods), so the whole observation counts.
-    const lowLoadSlots = risesWith(realSlots.map(s => s.rps), realSlots.map(s => s.p50Ms))
-      ? realSlots.filter(s => s.rps < peakRps * MetricsExtractor.LOW_LOAD_FRACTION)
-      : [];
-    const baselineSlots = lowLoadSlots.length > 0 ? lowLoadSlots : realSlots;
+    const lowLoadSlots = realSlots.filter(s => s.rps < peakRps * MetricsExtractor.LOW_LOAD_FRACTION);
+    const loadBaselineSlots = lowLoadSlots.length > 0 ? lowLoadSlots : realSlots;
 
-    const baselineP50Ms = this.median(baselineSlots.map(s => s.p50Ms));
-    const baselineP95Ms = this.median(baselineSlots.map(s => s.p95Ms));
-    const meanErrorRate = realSlots.reduce((sum, s) => sum + s.errorRate, 0) / realSlots.length;
+    // Errors are not a latency transient, so the warm-up counts here.
+    const allRealSlots = allSlots.filter(s => !s.isGap);
+    const meanErrorRate = allRealSlots.reduce((sum, s) => sum + s.errorRate, 0) / allRealSlots.length;
 
     // Regression walks the FULL array: the index has to stay a linear time axis, and
     // gap slots carry forward p50 precisely so they don't punch holes in the trend.
@@ -328,13 +326,33 @@ export class MetricsExtractor {
       nativeIntervalSeconds: grid.nativeIntervalSeconds,
       slotGridReason: grid.reason,
       observedSpanSeconds,
-      baselineP50Ms,
-      baselineP95Ms,
+      warmupSlotCount,
+      baselineP50Ms: median(realSlots.map(s => s.p50Ms)),
+      baselineP95Ms: median(realSlots.map(s => s.p95Ms)),
+      lowLoadP50Ms: median(loadBaselineSlots.map(s => s.p50Ms)),
+      lowLoadP95Ms: median(loadBaselineSlots.map(s => s.p95Ms)),
       peakRps,
       meanErrorRate,
       serviceCapacityPerReplica,
       driftSlopeMsPerSlot,
     };
+  }
+
+  /**
+   * Cold pods answer slowly whatever the load, which would inflate the baseline and hide how
+   * latency follows load. Compared at similar load, because some services are simply slower
+   * when idle and tests tend to start at low load. Log scale, so one extreme slot doesn't
+   * decide the cut alone.
+   *
+   * Errs towards keeping data: a slow start goes unnoticed if it outnumbers the later slots at
+   * that load, because it then sets the median it is compared with.
+   */
+  private countWarmupSlots(slots: TimeSlotStats[]): number {
+    const active = slots.filter(s => !s.isGap && s.rps > 0 && s.p50Ms > 0);
+    const slowness = active.map(s =>
+      Math.log(s.p50Ms / median(similarLoadSlots(active, s.rps).map(peer => peer.p50Ms))));
+    const cut = warmupLength(slowness, MetricsExtractor.MIN_SLOTS_FOR_STATS);
+    return cut > 0 ? active[cut].slotIndex : 0;
   }
 
   /**
@@ -363,23 +381,23 @@ export class MetricsExtractor {
 
     const result: TimeSlotStats[] = [];
     // Seeds are only used if slot 0 were empty, which per-endpoint windowing prevents.
-    let lastKnownP50 = this.median(sorted.map(r => r.p50Ms));
-    let lastKnownP95 = this.median(sorted.map(r => r.p95Ms));
-    let lastKnownReplica = Math.round(this.median(sorted.map(r => r.replicaCount)));
+    let lastKnownP50 = median(sorted.map(r => r.p50Ms));
+    let lastKnownP95 = median(sorted.map(r => r.p95Ms));
+    let lastKnownReplica = Math.round(median(sorted.map(r => r.replicaCount)));
 
     for (let slotIndex = 0; slotIndex < slotCount; slotIndex++) {
       const rows = buckets.get(slotIndex);
 
       if (rows && rows.length > 0) {
-        lastKnownP50 = this.median(rows.map(r => r.p50Ms));
-        lastKnownP95 = this.median(rows.map(r => r.p95Ms));
-        lastKnownReplica = Math.round(this.median(rows.map(r => r.replicaCount)));
+        lastKnownP50 = median(rows.map(r => r.p50Ms));
+        lastKnownP95 = median(rows.map(r => r.p95Ms));
+        lastKnownReplica = Math.round(median(rows.map(r => r.replicaCount)));
         result.push({
           slotIndex,
-          rps:          this.median(rows.map(r => r.rps)),
+          rps:          median(rows.map(r => r.rps)),
           p50Ms:        lastKnownP50,
           p95Ms:        lastKnownP95,
-          errorRate:    this.median(rows.map(r => r.errorRate)),
+          errorRate:    median(rows.map(r => r.errorRate)),
           replicaCount: lastKnownReplica,
           isGap: false,
         });
@@ -404,15 +422,6 @@ export class MetricsExtractor {
   }
 
   // ─── Math helpers ──────────────────────────────────────────────────────────
-
-  private median(values: number[]): number {
-    if (values.length === 0) return 0;
-    const sorted = [...values].sort((a, b) => a - b);
-    const mid = Math.floor(sorted.length / 2);
-    return sorted.length % 2 === 0
-      ? (sorted[mid - 1] + sorted[mid]) / 2
-      : sorted[mid];
-  }
 
   /**
    * Simple OLS linear regression slope (y over array index).

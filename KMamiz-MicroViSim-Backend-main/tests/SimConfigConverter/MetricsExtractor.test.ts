@@ -65,7 +65,7 @@ describe("MetricsExtractor slot bucketing", () => {
     expect(m.meanErrorRate).toBeCloseTo(0.02, 6);
   });
 
-  it("computes the baseline from low-load slots when latency rises with load", () => {
+  it("keeps a separate low-load baseline for loadDriven", () => {
     // Low load (rps 2) at 50ms, high load (rps 40) at 500ms.
     const samples: SampleSpec[] = [];
     for (let i = 0; i < 10; i++) {
@@ -79,23 +79,53 @@ describe("MetricsExtractor slot bucketing", () => {
     }
     const m = new MetricsExtractor().extract(buildCsv(samples)).get(KEY)!;
 
-    expect(m.peakRps).toBe(40);
-    expect(m.baselineP50Ms).toBe(50);
-    expect(m.baselineP95Ms).toBe(70);
-  });
-
-  it("computes the baseline from every slot when latency falls with load", () => {
-    // Slow warm-up at rps 2, then steady at rps 40.
-    const csv = buildEvenCsv(10, 60, i =>
-      i < 3 ? { rps: 2, p50Ms: 9, p95Ms: 25 } : { rps: 40, p50Ms: 6, p95Ms: 10 });
-    const m = new MetricsExtractor().extract(csv).get(KEY)!;
-    expect(m).toMatchObject({ baselineP50Ms: 6, baselineP95Ms: 10 });
+    expect(m).toMatchObject({ peakRps: 40, baselineP50Ms: 275, lowLoadP50Ms: 50, lowLoadP95Ms: 70 });
   });
 
   it("keeps gap slots out of the baseline", () => {
     const p50s = [6, 6, 9, 9, 9];
     const csv = buildCsv(p50s.map((p50Ms, i) => ({ offsetSeconds: (i < 2 ? i : i + 6) * 60, p50Ms })));
     expect(new MetricsExtractor().extract(csv).get(KEY)!.baselineP50Ms).toBe(9);
+  });
+});
+
+describe("MetricsExtractor warm-up", () => {
+  const extractP50s = (p50s: number[], errorRateOf: (i: number) => number = () => 0) =>
+    new MetricsExtractor().extract(buildEvenCsv(p50s.length, 60, i =>
+      ({ p50Ms: p50s[i], p95Ms: p50s[i] * 1.5, errorRate: errorRateOf(i) }))).get(KEY)!;
+  const steady = [10, 11, 10, 9, 10, 11, 10, 9, 10, 10];
+
+  it("leaves out a slow start", () => {
+    const m = extractP50s([2000, 900, ...steady]);
+    expect(m).toMatchObject({ warmupSlotCount: 2, baselineP50Ms: 10, baselineP95Ms: 15, observedSpanSeconds: 9 * 60 });
+    expect(m.slotStats.map(s => s.slotIndex)).toEqual([...steady.keys()]);
+  });
+
+  it("keeps a steady test, a late surge and a rising trend whole", () => {
+    expect(extractP50s(steady).warmupSlotCount).toBe(0);
+    expect(extractP50s([...steady, 900, 900]).warmupSlotCount).toBe(0);
+    expect(extractP50s([...Array(12).keys()].map(i => 10 + 5 * i)).warmupSlotCount).toBe(0);
+  });
+
+  it("keeps slots that are slow only because load is low", () => {
+    // Quiet for 4 minutes, busy for 7, then quiet and just as slow again.
+    const csv = buildEvenCsv(12, 60, i => (i < 4 || i === 11 ? { rps: 2, p50Ms: 9 } : { rps: 40, p50Ms: 6 }));
+    expect(new MetricsExtractor().extract(csv).get(KEY)!.warmupSlotCount).toBe(0);
+  });
+
+  it("leaves out a start slower than the same load later on", () => {
+    const csv = buildEvenCsv(12, 60, i => (i < 3 || i > 7 ? { rps: 2, p50Ms: i < 3 ? 90 : 9 } : { rps: 40, p50Ms: 6 }));
+    expect(new MetricsExtractor().extract(csv).get(KEY)!.warmupSlotCount).toBe(3);
+  });
+
+  it("leaves out half at most, and never starves pattern detection", () => {
+    const settling = [5000, 3000, 1500, 800, 400, 200, 100, 50, 20]; // 9 of 16 slots
+    expect(extractP50s([...settling, ...Array(7).fill(10)]).warmupSlotCount).toBe(8);
+    expect(extractP50s([2000, 900, 700, 10, 10, 10, 10]).warmupSlotCount).toBe(1); // 6 slots must remain
+  });
+
+  it("still counts warm-up errors", () => {
+    expect(extractP50s([2000, 900, ...steady], i => (i < 2 ? 0.6 : 0)).meanErrorRate).toBeCloseTo(0.1, 6);
   });
 });
 

@@ -5,7 +5,8 @@
  *
  * Responsibilities:
  *   1. Decide which delay type(s) best fit each endpoint's observed pattern
- *   2. Run a lightweight grid search around Layer 2's derived params
+ *   2. Run a lightweight grid search around Layer 2's derived params, and keep loadDriven /
+ *      gradualDrift only if they fit better than plain jitter (see calibrate)
  *   3. Score each candidate config with a weighted MAPE across latency / error / RPS
  *   4. Output a ConverterResult that can be patched directly into microvisim.yaml
  *
@@ -52,7 +53,7 @@ import {
     slotsPerHourFor,
 } from "../../entities/TSimConfigConverter";
 import { MetricsExtractor } from "./MetricsExtractor";
-import { correlationT, pearsonCorrelation, risesWith } from "./Stats";
+import { correlationT, pearsonCorrelation, risesWith, similarLoadSlots } from "./Stats";
 
 // ─── Simulator interface (injected, avoids circular import) ──────────────────
 
@@ -119,16 +120,20 @@ export interface ConverterServiceOptions {
     mapeSamplesPerCandidate?: number;
 }
 
+interface DelaySelection {
+    selectedTypes: DelayType[];
+    selectionReasons: Partial<Record<DelayType, string>>;
+    /** Drift rate with RPS removed, for when loadDriven and gradualDrift are used together. */
+    driftRatePerSlot?: number;
+}
+
 export class ConverterService {
     /** Grid search tries ±30% around the derived value in 7 steps; odd, so the centre is tried. */
     private static readonly SEARCH_RANGE_PCT = 0.3;
     private static readonly SEARCH_STEPS = 7;
     /** p50 and p95 surge that counts as a spike: spikeMagnitude ≥ 1 cannot express less than 2×. */
     private static readonly SPIKE_RATIO_THRESHOLD = 2.0;
-    /** Similar load: RPS between 0.5× and 2× the slot's own. */
-    private static readonly SIMILAR_LOAD_MIN = 0.5;
-    private static readonly SIMILAR_LOAD_MAX = 2;
-    /** Tighter lower bound when latency rises with load: lighter slots are faster by nature. */
+    /** Tighter lower bound of similar load when latency rises with load: lighter slots are faster by nature. */
     private static readonly SIMILAR_LOAD_MIN_LOAD_DRIVEN = 0.8;
 
     private readonly weights: { latency: number; errorRate: number; rps: number };
@@ -171,25 +176,12 @@ export class ConverterService {
     ): ConvertedEndpointConfig {
         // Step 1: select delay types from observed pattern
         const selection = this.selectDelayTypes(observed, derivedIn);
-        const { selectedTypes, selectionReasons } = selection;
-        // Load-vs-drift resolution may drop drift or re-estimate its rate without RPS.
-        const derived: DerivedEndpointParams = {
-            ...derivedIn,
-            hasDrift: selectedTypes.includes("gradualDrift"),
-            driftRatePerSlot: selection.driftRatePerSlot ?? derivedIn.driftRatePerSlot,
-        };
 
-        // Step 2: build initial delay array from derived params (per-slot units)
-        const initialDelays = this.buildDelays(selectedTypes, derived, observed);
+        // Step 2: grid search over latencyMs, for the selected types and the simpler alternatives
+        const { selectedTypes, selectionReasons, derived, bestDelays, bestMape } =
+            this.calibrate(observed, derivedIn, selection);
 
-        // Step 3: grid search over latencyMs
-        const { bestDelays, bestMape } = this.gridSearch(
-            observed,
-            derived,
-            initialDelays,
-        );
-
-        // Step 4: convert per-slot quantities to the target simulator's per-hour units
+        // Step 3: convert per-slot quantities to the target simulator's per-hour units
         const slotsPerHour = slotsPerHourFor(observed.slotDurationSeconds);
         const emittedDelays = this.toHourlyEmitUnits(bestDelays, slotsPerHour);
 
@@ -222,11 +214,7 @@ export class ConverterService {
     private selectDelayTypes(
         observed: EndpointObservedMetrics,
         derived: DerivedEndpointParams,
-    ): {
-        selectedTypes: DelayType[];
-        selectionReasons: Partial<Record<DelayType, string>>;
-        driftRatePerSlot?: number;
-    } {
+    ): DelaySelection {
         const types: DelayType[] = [];
         const reasons: Partial<Record<DelayType, string>> = {};
 
@@ -549,11 +537,10 @@ export class ConverterService {
         const realSlots = observed.slotStats.filter(s => !s.isGap);
         const minLoad = risesWith(realSlots.map(s => s.rps), realSlots.map(s => s.p50Ms))
             ? ConverterService.SIMILAR_LOAD_MIN_LOAD_DRIVEN
-            : ConverterService.SIMILAR_LOAD_MIN;
+            : undefined;
         return observed.slotStats.map(slot => {
             if (slot.isGap) return 0;
-            const peers = realSlots.filter(s =>
-                s.rps >= slot.rps * minLoad && s.rps <= slot.rps * ConverterService.SIMILAR_LOAD_MAX);
+            const peers = similarLoadSlots(realSlots, slot.rps, minLoad);
             const surgeOf = (key: "p50Ms" | "p95Ms") => {
                 const usual = this.median(peers.map(s => s[key]));
                 return usual > 0 ? slot[key] / usual : 0;
@@ -677,6 +664,15 @@ export class ConverterService {
     ): SlotModel {
         const notes: string[] = [];
 
+        if (observed.warmupSlotCount > 0) {
+            const total = observed.warmupSlotCount + observed.slotStats.length;
+            const atLimit = observed.warmupSlotCount >= Math.floor(total / 2);
+            notes.push(
+                `first ${observed.warmupSlotCount} of ${total} slots left out of latency as warm-up` +
+                (atLimit ? `; half is the limit, so the test may not have been steady for long` : "") + `.`,
+            );
+        }
+
         if (derived.diagnostics.insufficientSlots) {
             notes.push(
                 `only ${observed.slotStats.length} slot(s) available; pattern detection ` +
@@ -753,6 +749,59 @@ export class ConverterService {
     }
 
     // ─── Grid search ───────────────────────────────────────────────────────────
+
+    /**
+     * A correlation with load or time shows that latency rises, not that the simulator's
+     * formula rises as much. So loadDriven and gradualDrift must earn their place: starting
+     * from plain jitter, more structure wins only if it lowers the calibration error by more
+     * than the simulation's own noise.
+     */
+    private calibrate(
+        observed: EndpointObservedMetrics,
+        derivedIn: DerivedEndpointParams,
+        selection: DelaySelection,
+    ): {
+        selectedTypes: DelayType[];
+        selectionReasons: Partial<Record<DelayType, string>>;
+        derived: DerivedEndpointParams;
+        bestDelays: TSimulationEndpointDelay[];
+        bestMape: MapeScores;
+    } {
+        const { selectedTypes, selectionReasons, driftRatePerSlot } = selection;
+        const structural = selectedTypes.filter(t => t === "loadDriven" || t === "gradualDrift");
+        const overlays = selectedTypes.filter(t => t === "spike");
+        const baselines: DelayType[][] = [["jitter"], ...structural.map(t => [t])];
+        if (structural.length > 1) baselines.push(structural);
+
+        const candidates = baselines.map(baseline => {
+            const loadDriven = baseline.includes("loadDriven");
+            const derived: DerivedEndpointParams = {
+                ...derivedIn,
+                latencyMs: loadDriven ? derivedIn.lowLoadLatencyMs : derivedIn.latencyMs,
+                jitterMs: loadDriven ? derivedIn.lowLoadJitterMs : derivedIn.jitterMs,
+                hasDrift: baseline.includes("gradualDrift"),
+                driftRatePerSlot: (baseline.length > 1 ? driftRatePerSlot : undefined) ?? derivedIn.driftRatePerSlot,
+            };
+            const delays = this.buildDelays([...baseline, ...overlays], derived, observed);
+            return { baseline, derived, ...this.gridSearch(observed, derived, delays) };
+        });
+
+        const best = candidates.reduce((kept, c) => {
+            const noise = Math.max(kept.bestMape.weightedStdDev, c.bestMape.weightedStdDev);
+            return c.bestMape.weighted < kept.bestMape.weighted - noise ? c : kept;
+        });
+
+        const types = [...best.baseline, ...overlays];
+        const reasons: Partial<Record<DelayType, string>> = {};
+        for (const t of types) reasons[t] = selectionReasons[t] ?? "baseline noise";
+        if (candidates.length > 1) {
+            const errors = candidates.map(c => `${c.baseline.join("+")} ${c.bestMape.weighted.toFixed(1)}`).join(", ");
+            for (const t of best.baseline) reasons[t] += `; kept on calibration error (${errors})`;
+        }
+
+        const { derived, bestDelays, bestMape } = best;
+        return { selectedTypes: types, selectionReasons: reasons, derived, bestDelays, bestMape };
+    }
 
     private gridSearch(
         observed: EndpointObservedMetrics,

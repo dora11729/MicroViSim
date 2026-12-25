@@ -11,8 +11,8 @@
  *   - Direct YAML patch when fine-tuning is skipped
  *
  * Derivation logic per parameter:
- *   latencyMs          ← baselineP50Ms (median p50; low-load slots only when latency rises with load)
- *   jitterMs           ← baselineP95Ms − baselineP50Ms
+ *   latencyMs          ← median p50 (over low-load slots for loadDriven)
+ *   jitterMs           ← median p95 − latencyMs
  *   errorRate          ← meanErrorRate, floored to 2 decimals of a percent
  *   capacityPerReplica ← median RPS per replica at 100% CPU (see deriveCapacityPerReplica)
  *   driftRatePerSlot   ← driftSlopeMsPerSlot            (ms per CALIBRATION slot)
@@ -58,7 +58,8 @@ export class ParameterDeriver {
   // ─── Per-endpoint derivation ───────────────────────────────────────────────
 
   private deriveOne(m: EndpointObservedMetrics): DerivedEndpointParams {
-    const { latencyMs, jitterMs } = this.deriveLatencyAndJitter(m);
+    const { latencyMs, jitterMs } = this.deriveLatencyAndJitter(m.baselineP50Ms, m.baselineP95Ms);
+    const lowLoad = this.deriveLatencyAndJitter(m.lowLoadP50Ms, m.lowLoadP95Ms);
     const errorRate  = this.deriveErrorRate(m);
     const capacityPerReplica = this.deriveCapacityPerReplica(m);
 
@@ -74,6 +75,8 @@ export class ParameterDeriver {
       endpoint: m.endpoint,
       latencyMs,
       jitterMs,
+      lowLoadLatencyMs: lowLoad.latencyMs,
+      lowLoadJitterMs: lowLoad.jitterMs,
       errorRate,
       capacityPerReplica,
       hasDrift,
@@ -90,11 +93,11 @@ export class ParameterDeriver {
    * Two decimals, not whole ms: sub-millisecond services (sidecar-measured p50 ≈ 0.25ms)
    * would otherwise be lifted to 1ms and lose their jitter entirely.
    */
-  private deriveLatencyAndJitter(m: EndpointObservedMetrics): { latencyMs: number; jitterMs: number } {
+  private deriveLatencyAndJitter(p50Ms: number, p95Ms: number): { latencyMs: number; jitterMs: number } {
     const round2 = (v: number) => Math.round(v * 100) / 100;
     return {
-      latencyMs: Math.max(0.01, round2(m.baselineP50Ms)),
-      jitterMs: Math.max(0, round2(m.baselineP95Ms - m.baselineP50Ms)),
+      latencyMs: Math.max(0.01, round2(p50Ms)),
+      jitterMs: Math.max(0, round2(p95Ms - p50Ms)),
     };
   }
 

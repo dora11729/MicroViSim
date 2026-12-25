@@ -73,14 +73,19 @@ export interface EndpointObservedMetrics {
     nativeIntervalSeconds: number;
     /** How slotDurationSeconds was chosen (native / coarsened / capped / explicit). */
     slotGridReason: string;
-    /** Span actually covered by this endpoint's own rows (first → last timestamp). */
+    /** Span covered by slotStats: this endpoint's own rows, minus the warm-up. */
     observedSpanSeconds: number;
+    /** Leading slots left out of slotStats as warm-up. */
+    warmupSlotCount: number;
 
-    /** Medians over non-gap slots; low-load slots only when p50 rises with RPS. */
+    /** Medians over non-gap slots. */
     baselineP50Ms: number;
     baselineP95Ms: number;
+    /** Same, over low-load slots only: loadDriven's resting latency, free of queueing. */
+    lowLoadP50Ms: number;
+    lowLoadP95Ms: number;
     peakRps: number;
-    meanErrorRate: number;      // mean over non-gap slots only
+    meanErrorRate: number;      // mean over non-gap slots, warm-up included
 
     /** Median RPS per replica at 100% CPU, over the whole service (RPS summed across its endpoints). */
     serviceCapacityPerReplica: number;
@@ -144,6 +149,9 @@ export interface DerivedEndpointParams {
     endpoint: string;
     latencyMs: number;
     jitterMs: number;
+    /** latencyMs / jitterMs to use with loadDriven, which adds the load's share itself. */
+    lowLoadLatencyMs: number;
+    lowLoadJitterMs: number;
     errorRate: number;    // 0–1, maps to errorRatePercentage after ×100
     capacityPerReplica: number;   // req/second — duration-independent
 
